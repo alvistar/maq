@@ -123,29 +123,67 @@ async fn serve(
                 }
             }
             Some(event) = incoming.recv() => {
-                match event {
-                    Event::Closed(id) | Event::Message(id, ClientMessage::Cancel, _) => queue.disconnected(id),
-                    Event::Message(id, ClientMessage::Request(request), replies) => {
-                        queue.request(id, request, replies, now());
-                    }
-                    Event::Message(id, ClientMessage::Started { pgid }, _) => queue.started(id, pgid),
-                    Event::Message(id, ClientMessage::Done { peak, .. }, replies) => {
-                        let peak = queue.done(id, peak);
-                        let _ = replies.try_send(DaemonMessage::Finished { peak });
-                    }
-                    Event::Message(_, ClientMessage::Status, replies) => {
-                        let _ = replies.try_send(DaemonMessage::Status { jobs: queue.status(now()) });
-                    }
-                    Event::Message(_, ClientMessage::Hello { .. }, _) => {}
-                }
-                queue.admit(now());
+                let received_at = now();
+                handle_event(&mut queue, event, received_at);
+                drain_events(&mut queue, &mut incoming, received_at);
+                let checked_at = now();
+                queue.advance_brake(checked_at);
+                queue.admit(checked_at);
             }
             _ = tick.tick() => {
+                drain_events(&mut queue, &mut incoming, now());
                 queue.reap_orphans(ffi::group_exists);
                 sample_tick(&mut queue, &counters, &mut log, now());
-                queue.admit(now());
+                let checked_at = now();
+                queue.advance_brake(checked_at);
+                queue.admit(checked_at);
             }
         }
+    }
+}
+
+// Drain a bounded snapshot so a queued completion or exit can invalidate
+// a prepare before it is authorized, without starving the pressure tick.
+fn drain_events(queue: &mut Queue, incoming: &mut mpsc::Receiver<Event>, now: SystemTime) {
+    for _ in 0..incoming.len() {
+        let Ok(event) = incoming.try_recv() else {
+            break;
+        };
+        handle_event(queue, event, now);
+    }
+}
+
+fn handle_event(queue: &mut Queue, event: Event, now: SystemTime) {
+    match event {
+        Event::Closed(id) | Event::Message(id, ClientMessage::Cancel, _) => {
+            queue.disconnected(id, now);
+        }
+        Event::Message(id, ClientMessage::Request(request), replies) => {
+            queue.request(id, request, replies, now);
+        }
+        Event::Message(id, ClientMessage::Started { pgid, control }, _) => {
+            queue.started(id, pgid, control);
+        }
+        Event::Message(id, ClientMessage::GroupReady { serial }, _) => {
+            queue.group_ready(id, serial);
+        }
+        Event::Message(id, ClientMessage::GroupControlled { serial, applied }, _) => {
+            queue.group_controlled(id, serial, applied, now);
+        }
+        Event::Message(id, ClientMessage::Exiting, _) => {
+            queue.exiting(id);
+        }
+        Event::Message(id, ClientMessage::ExitThawed, _) => queue.exit_thawed(id),
+        Event::Message(id, ClientMessage::Done { peak, .. }, replies) => {
+            let peak = queue.done(id, peak, now);
+            let _ = replies.try_send(DaemonMessage::Finished { peak });
+        }
+        Event::Message(_, ClientMessage::Status, replies) => {
+            let _ = replies.try_send(DaemonMessage::Status {
+                jobs: queue.status(now),
+            });
+        }
+        Event::Message(_, ClientMessage::Hello { .. }, _) => {}
     }
 }
 
@@ -178,13 +216,14 @@ fn sample_tick(
             None
         }
     };
-    queue.observe_pressure(now, pressure);
     for (id, pgid) in queue.jobs_to_measure() {
         let usage = counters.job_usage(pgid).inspect_err(|error| {
             let _ = writeln!(messages, "could not measure pgid {pgid}: {error}");
         });
         queue.record_usage(id, usage.ok());
     }
+    queue.observe_pressure(now, pressure);
+    queue.report_frozen(now);
     let cliff = match counters.cliff() {
         Ok(current) => {
             let delta = log.previous_cliff.map(|previous| current.delta(previous));

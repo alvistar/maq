@@ -36,7 +36,7 @@ The fixed, configured memory that all running and frozen jobs of the queue toget
 _Avoid_: learned cap, cap
 
 **Brake**:
-The part that freezes the newest running job of the queue when memory pressure rises, and never the oldest; it freezes, it never kills.
+The part that authorizes freezing the newest running queue job under memory pressure while protecting the oldest. It leaves kills to the cliff.
 _Avoid_: throttle, oomd
 
 **Orphan**:

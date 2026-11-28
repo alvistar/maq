@@ -391,6 +391,129 @@ fn cancels_each_waiting_signal_without_starting_the_command() {
 }
 
 #[test]
+fn a_signal_thaws_the_frozen_group_after_the_daemon_marks_it_exiting() {
+    let daemon = Daemon::start();
+    let path = daemon.dir.join("brake.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind fake peer");
+    let job = Job::start(daemon.maq().env("MAQ_SOCKET", &path).args([
+        "run",
+        "--mem",
+        "1G",
+        "--",
+        "/usr/bin/perl",
+        "-e",
+        "print STDERR qq(ready\n); sleep 30",
+    ]));
+    let mut wire = grant_brake_test(&listener);
+    let started = read_brake_frame(&mut wire);
+    assert_eq!(started["type"], "started");
+    assert_eq!(started["control"], true);
+    let pgid = started["pgid"].as_u64().expect("started pgid").to_string();
+    assert_eq!(job.line(), "maq: granted");
+    assert_eq!(job.line(), "ready");
+
+    let action = |serial, action| serde_json::json!({"type":"control_group","serial":serial,"action":action});
+    let result = |serial, applied| serde_json::json!({"type":"group_controlled","serial":serial,"applied":applied});
+    for (serial, command, notice) in [
+        (1, "freeze", "frozen"),
+        (2, "resume", "resumed"),
+        (3, "freeze", "frozen"),
+    ] {
+        prepare_brake_test(&mut wire, serial);
+        send_brake_frame(&mut wire, &action(serial, command));
+        assert_eq!(read_brake_frame(&mut wire), result(serial, true));
+        assert_eq!(job.line(), format!("maq: {notice}"));
+        if serial == 1 {
+            send_brake_frame(
+                &mut wire,
+                &serde_json::json!({"type":"frozen_heartbeat","elapsed":60,"position":2}),
+            );
+            assert_eq!(job.line(), "maq: still frozen: 60s elapsed, position 2");
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let out = Command::new("/bin/ps")
+                .args(["-o", "state=", "-p", &pgid])
+                .output()
+                .expect("probe command state");
+            assert!(out.status.success(), "the command remains alive");
+            let state = String::from_utf8_lossy(&out.stdout);
+            if state.trim().starts_with('T') == (command == "freeze") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "command never reached {notice} state after action {serial}: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    job.signal("-TERM");
+    assert_eq!(read_brake_frame(&mut wire)["type"], "exiting");
+    send_brake_frame(&mut wire, &action(4, "freeze"));
+    assert_eq!(read_brake_frame(&mut wire), result(4, false));
+    send_brake_frame(&mut wire, &serde_json::json!({"type":"exit_acknowledged"}));
+    assert_eq!(read_brake_frame(&mut wire)["type"], "exit_thawed");
+    assert_eq!(job.line(), "maq: resumed");
+    let done = read_brake_frame(&mut wire);
+    assert_eq!(done["type"], "done");
+    assert_eq!(done["exit"], 143);
+    send_brake_frame(&mut wire, &serde_json::json!({"type":"finished","peak":0}));
+    assert_eq!(job.finish().status.code(), Some(143));
+    fs::remove_file(path).expect("remove fake listener path");
+}
+
+fn read_brake_frame(wire: &mut BufReader<UnixStream>) -> Value {
+    let mut line = String::new();
+    wire.read_line(&mut line).expect("client frame");
+    serde_json::from_str(&line).expect("client JSON")
+}
+
+fn send_brake_frame(wire: &mut BufReader<UnixStream>, frame: &Value) {
+    writeln!(wire.get_mut(), "{frame}").expect("daemon frame");
+}
+
+fn prepare_brake_test(wire: &mut BufReader<UnixStream>, serial: u64) {
+    send_brake_frame(
+        wire,
+        &serde_json::json!({"type":"prepare_group","serial":serial}),
+    );
+    assert_eq!(
+        read_brake_frame(wire),
+        serde_json::json!({"type":"group_ready","serial":serial})
+    );
+}
+
+fn grant_brake_test(listener: &std::os::unix::net::UnixListener) -> BufReader<UnixStream> {
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let wire = loop {
+        match listener.accept() {
+            Ok((wire, _)) => break wire,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "client did not connect");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("client connection: {error}"),
+        }
+    };
+    wire.set_nonblocking(false).expect("blocking wire");
+    wire.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("wire timeout");
+    let mut wire = BufReader::new(wire);
+    assert_eq!(read_brake_frame(&mut wire)["type"], "hello");
+    send_brake_frame(&mut wire, &serde_json::json!({"type":"welcome","v":1}));
+    assert_eq!(read_brake_frame(&mut wire)["type"], "request");
+    send_brake_frame(
+        &mut wire,
+        &serde_json::json!({"type":"grant","id":7,"nice":0}),
+    );
+    wire
+}
+
+#[test]
 fn forwards_signals_to_group_and_escalates_a_second_signal_to_maq() {
     let daemon = Daemon::start();
     let job = Job::start(daemon.maq().args([
@@ -555,6 +678,107 @@ fn foreground_job_reads_the_callers_tty() {
     assert!(output.status.success(), "{output:?}");
     let transcript = String::from_utf8(output.stdout).expect("terminal transcript");
     assert!(transcript.contains("tty read release"), "{transcript:?}");
+}
+
+#[test]
+fn brake_notices_do_not_stop_the_background_client_on_a_tostop_terminal() {
+    let daemon = Daemon::start();
+    let path = daemon.dir.join("brake-tty.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind fake peer");
+    // Keep a parent in the controlling session while maq has its own process
+    // group. Darwin rejects TOSTOP writes from orphaned groups with EIO.
+    let supervisor = r"
+import os, signal, subprocess, sys, termios
+attrs = termios.tcgetattr(0)
+attrs[3] |= termios.TOSTOP
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+def foreground():
+    os.setpgid(0, 0)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+    os.tcsetpgrp(0, os.getpgrp())
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+client = subprocess.Popen(sys.argv[1:], preexec_fn=foreground)
+try:
+    sys.exit(client.wait(timeout=8))
+except subprocess.TimeoutExpired:
+    client.kill()
+    client.wait()
+    raise
+";
+    let mut script = Command::new("/usr/bin/script");
+    script
+        .env("MAQ_SOCKET", &path)
+        .env_remove("MAQ_JOB")
+        .env_remove("CI")
+        .args([
+            "-q",
+            "/dev/null",
+            "python3",
+            "-c",
+            supervisor,
+            MAQ,
+            "run",
+            "--mem",
+            "1G",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo ready >&2; read -r word",
+        ]);
+    let mut job = Job::start(&mut script);
+    let tty = job
+        .child
+        .as_mut()
+        .expect("script child")
+        .stdout
+        .take()
+        .expect("transcript");
+    let (send, transcript) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(tty).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let line = || {
+        transcript
+            .recv_timeout(Duration::from_secs(2))
+            .expect("terminal line")
+    };
+    let mut wire = grant_brake_test(&listener);
+    assert_eq!(read_brake_frame(&mut wire)["type"], "started");
+    assert_eq!(line(), "maq: granted");
+    assert_eq!(line(), "ready");
+
+    for (serial, action, notice) in [(1, "freeze", "frozen"), (2, "resume", "resumed")] {
+        prepare_brake_test(&mut wire, serial);
+        send_brake_frame(
+            &mut wire,
+            &serde_json::json!({"type":"control_group","serial":serial,"action":action}),
+        );
+        assert_eq!(
+            read_brake_frame(&mut wire),
+            serde_json::json!({"type":"group_controlled","serial":serial,"applied":true})
+        );
+        assert_eq!(line(), format!("maq: {notice}"));
+    }
+    job.child
+        .as_mut()
+        .expect("script child")
+        .stdin
+        .as_mut()
+        .expect("terminal input")
+        .write_all(b"release\n")
+        .expect("release command");
+    let done = read_brake_frame(&mut wire);
+    assert_eq!(
+        (done["type"].as_str(), done["exit"].as_i64()),
+        (Some("done"), Some(0))
+    );
+    send_brake_frame(&mut wire, &serde_json::json!({"type":"finished","peak":0}));
+    assert!(job.finish().status.success());
+    fs::remove_file(path).expect("remove fake listener path");
 }
 
 #[test]
