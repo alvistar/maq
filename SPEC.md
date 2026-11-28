@@ -68,7 +68,8 @@ failed, the job keeps its last reservation and the current footprint and CPU tim
 
 `install` writes `~/Library/LaunchAgents/maq.plist` (label `maq`, `RunAtLoad`, `KeepAlive`, program
 `/opt/homebrew/bin/maq daemon`), loads it, and restarts the daemon if it runs. Idempotent; safe with jobs
-running (§7). `uninstall` unloads and removes the plist. Upgrade: `brew upgrade maq && maq service install`.
+running (§7). `uninstall` unloads and removes the plist. An empty lock file in the user's maq
+support directory serializes the service commands. Upgrade: `brew upgrade maq && maq service install`.
 ([Daemon…](https://github.com/alvistar/guardrails/issues/16))
 
 ### `maq daemon`
@@ -134,7 +135,7 @@ Client → daemon:
 | `group_controlled` | `serial`, `applied` |
 | `exiting` | — |
 | `exit_thawed` | — |
-| `redeclare` | same fields as `request`; running clients add `pgid`, `started_at` (Unix milliseconds), `cliff_control` if supported, and `exiting` when forwarding an exit signal |
+| `redeclare` | same fields as `request`, plus the known `enqueue_order`; running clients add `pgid`, `started_at` (Unix milliseconds), the known `start_order`, `cliff_control` if supported, and `exiting` when forwarding an exit signal |
 | `done` | `exit`, `peak` |
 | `cancel` | — |
 | `status` | — |
@@ -144,9 +145,10 @@ Daemon → client:
 | type | fields |
 |---|---|
 | `welcome` | `v` |
-| `accepted` | `mem` (the resolved request in bytes), `previous_peak` (the prior attempt's combined peak on a cliff retry) |
+| `accepted` | `mem` (the resolved request in bytes), `enqueue_order`, `previous_peak` (the prior attempt's combined peak on a cliff retry) |
 | `state` | `state`, `reason`, `position`, `need`, `free` (drives the `maq:` lines) |
 | `grant` | `id` (the job id for `MAQ_JOB`), `nice` (the configured priority adjustment) |
+| `started_recorded` | `order` (daemon-recorded order of the running group's start) |
 | `finished` | `peak` (the highest sampled group footprint or the peak reported in `done`) |
 | `status` | `jobs` (entries from the queue snapshot, in display order) |
 | `status_end` | — |
@@ -166,10 +168,11 @@ released a stopped group for exit.
 A matching `cliff_kill` authorizes SIGKILL through the same control exchange. A client
 must advertise both capabilities to receive it. After applying the signal, the client
 waits for the process group to exit. If SIGKILL ended the command, it sends a new
-`request` on the same connection, or a waiting `redeclare` after a lost connection. A command that already finished keeps its exit status.
-The retry preserves the original enqueue time and sets `at_head: true` and `attempt: 2`.
-On the same connection, the daemon completes the prior attempt and enqueues the retry before granting any other job against the released reservation. When the attempt reaches `max_attempts`, the
-client reports `done` and exits 137 after the kill.
+`request` on the same connection, or a waiting `redeclare` after a lost connection. A command
+that already finished keeps its exit status. The retry preserves the original enqueue time and
+sets `at_head: true` and `attempt: 2`. On the same connection, the daemon completes the prior
+attempt and enqueues the retry before granting any other job against the released reservation.
+When the attempt reaches `max_attempts`, the client reports `done` and exits 137 after the kill.
 
 `argv`, `cwd` and status `command` carry valid UTF-8 as JSON strings and other byte strings as
 `{"hex":"ff"}`. Text status quotes UTF-8 strings and formats byte strings with `b"\xff"` escapes.
@@ -179,6 +182,7 @@ Clients treat an unfamiliar waiting reason as a generic wait.
 negotiated version in `welcome`. Other versions get a refusal and the client exits 125
 with `run maq service install`. Protocol 1 sessions receive only the original `memory` and
 `head` wait reasons, `hex:` strings for non-UTF-8 status fields, and `orphan` for lingering jobs.
+Restart recovery covers restart-capable clients from the first release onward.
 
 **Orphan.** If the socket drops without `done` while the daemon runs, the job becomes an **Orphan**: it
 keeps its reservation and remains measured while its process group has processes. If the direct
@@ -188,12 +192,18 @@ ownerless groups. A recorded freeze and reservation stay until the group is conf
 
 ## 7. Restart without a state file
 
-The daemon keeps no state on disk. When the socket drops, each `maq run` reconnects (30 s retry) and
-sends `redeclare`. A freshly started daemon waits `restart_wait` (5 s) before any new admission; waiting
-jobs keep their place by `enqueued_at`. A live client thaws its group on disconnect and
-redeclares it with its resolved memory request. An empty advisory lock file serializes socket
-ownership and lets a replacement safely reclaim a socket after an abrupt exit. Accepted gap: a command whose `maq run` died with SIGKILL during
-the restart runs on unseen.
+The daemon keeps no queue state on disk. When the socket drops, each `maq run` has 30 s to connect
+and get its `redeclare` accepted. A freshly started daemon waits `restart_wait` (5 s) before any new
+admission. Waiting jobs keep their place by `enqueued_at` and retain their recorded order when
+timestamps tie. A live client thaws its group on disconnect and redeclares it with its resolved
+memory request. The daemon measures restored jobs before granting against their reservations.
+A restored group whose client never received a recorded start order remains measured and
+reserved. Brake and cliff control require a known start order.
+
+An empty advisory lock file serializes socket ownership and lets a replacement safely reclaim a
+socket after an abrupt exit. Accepted gap: groups with no reconnecting owner run on unseen after
+daemon restart. This includes Orphans and lingering groups whose owner was already gone or whose
+direct command exits before the owner can reconnect.
 
 ## 8. Measurement (one tick per second)
 
@@ -235,7 +245,8 @@ Each tick reads:
 
 ## 10. Brake
 
-On queue jobs only. The daemon protects its oldest running job when it authorizes a freeze.
+On queue jobs only. The daemon protects its oldest job in the running phase when it authorizes a
+freeze. Orphan and lingering records keep their reservations outside that selection.
 The owning client delivers the signal while it still holds the command's unreaped leader.
 The condition can change after authorization while the action is crossing the socket.
 The daemon selects groups by the order in which their starts were recorded. Without an owning

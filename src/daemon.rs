@@ -53,14 +53,15 @@ pub(crate) async fn run(path: &Path, config: Config) -> io::Result<()> {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
     // The lock file stays in place so all contenders open the same inode.
-    let _lock = ffi::lock_socket(Path::new(&lock_path))?;
+    let _lock = ffi::lock_file(Path::new(&lock_path), false)
+        .map_err(|error| io::Error::other(format!("cannot lock daemon socket: {error}")))?;
     let listener = bind(path).await?;
     let _socket = SocketFile(path.to_path_buf());
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     let mut queue = Queue::new(config, ffi::physical_ram()?);
     let anchor = SystemTime::now();
     let elapsed = Instant::now();
-    queue.start_recovery(anchor);
+    queue.start_recovery(anchor, ffi::monotonic_epoch()?);
     serve(listener, queue, || anchor + elapsed.elapsed(), signals).await
 }
 
@@ -188,7 +189,10 @@ fn handle_event(queue: &mut Queue, event: Event, now: SystemTime) {
             queue.request(id, request, replies, now);
         }
         Event::Message(id, ClientMessage::Redeclare(declaration), replies) => {
-            queue.redeclare(id, declaration, replies, now);
+            queue.redeclare(id, declaration, replies.clone(), now);
+            if let Some(order) = queue.start_order(id) {
+                let _ = replies.try_send(DaemonMessage::StartedRecorded { order });
+            }
         }
         Event::Message(
             id,
@@ -197,7 +201,7 @@ fn handle_event(queue: &mut Queue, event: Event, now: SystemTime) {
                 control,
                 cliff_control,
             },
-            _,
+            replies,
         ) => {
             let control = match (control, cliff_control) {
                 (true, true) => GroupControl::Cliff,
@@ -205,6 +209,9 @@ fn handle_event(queue: &mut Queue, event: Event, now: SystemTime) {
                 (false, _) => GroupControl::None,
             };
             queue.started(id, pgid, control);
+            if let Some(order) = queue.start_order(id) {
+                let _ = replies.try_send(DaemonMessage::StartedRecorded { order });
+            }
         }
         Event::Message(id, ClientMessage::GroupReady { serial }, _) => {
             queue.group_ready(id, serial);
@@ -338,6 +345,7 @@ async fn session(
                     }
                     protocol::send(&mut write, &DaemonMessage::StatusEnd).await?;
                 }
+                DaemonMessage::StartedRecorded { .. } if version == PREVIOUS_VERSION => {}
                 DaemonMessage::State { reason, .. }
                     if version == PREVIOUS_VERSION && !matches!(reason, Reason::Memory | Reason::Head) => {}
                 message => protocol::send(&mut write, &message).await?,

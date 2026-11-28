@@ -69,10 +69,20 @@ pub(crate) struct Redeclaration {
     pub(crate) pgid: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) start_order: Option<RecordedOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enqueue_order: Option<RecordedOrder>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) exiting: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cliff_control: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct RecordedOrder {
+    pub(crate) epoch: u64,
+    pub(crate) index: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -172,6 +182,8 @@ pub(crate) enum DaemonMessage {
     Accepted {
         mem: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        enqueue_order: Option<RecordedOrder>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         previous_peak: Option<u64>,
     },
     State {
@@ -184,6 +196,9 @@ pub(crate) enum DaemonMessage {
     Grant {
         id: u64,
         nice: u8,
+    },
+    StartedRecorded {
+        order: RecordedOrder,
     },
     PrepareGroup {
         serial: u64,

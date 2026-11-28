@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: "No state file: clients re-declare their jobs"
-description: "A daemon restart forgets nothing because each maq run reconnects and re-declares its job; maq keeps no state on disk."
+description: "Clients restore connected jobs after a daemon restart; maq keeps no queue state on disk."
 status: stable
 date: 2026-11-28
 tags:
@@ -28,7 +28,10 @@ In the membrake trial a restart forgot running admissions. maq must survive `bre
 - Clients re-declare.
 ## Decision Outcome
 A fresh daemon leaves time for clients to reconstruct its queue and
-reservations. A command whose `maq run` died during the restart can run unseen.
+reservations. Any group whose owner cannot reconnect can run unseen after a
+restart. This includes lingering groups whose direct command exits before it
+reconnects. Keep the ordering information with the client so reconnect order
+cannot move waiters or change which running job the brake protects.
 The empty socket lock file gives competing starts a shared inode and survives a
 crash without retaining ownership. Removing it while a daemon is active would
 let a second daemon acquire a different inode and displace the first.

@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::ffi;
 use crate::protocol::{
     self, ClientMessage, DaemonMessage, Frame, GroupAction, HEARTBEAT, JobStatus, Reason,
-    Redeclaration, Request, State, VERSION,
+    RecordedOrder, Redeclaration, Request, State, VERSION,
 };
 
 const SETUP_ERROR: i32 = 125;
@@ -119,7 +119,7 @@ async fn connect(path: &Path, deadline: Instant) -> io::Result<Session> {
 fn daemon_timeout() -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
-        "daemon not running, run maq service install",
+        "daemon did not respond, run maq service install",
     )
 }
 
@@ -160,6 +160,7 @@ pub(crate) fn direct(argv: &[OsString]) -> i32 {
 pub(crate) async fn run(path: &Path, mem: Option<u64>, argv: &[OsString]) -> io::Result<i32> {
     let mut signals = Signals::new()?;
     let mut session = None;
+    let mut enqueue_order = None;
     let mut request = Request {
         mem,
         enqueued_at: protocol::timestamp(SystemTime::now()),
@@ -170,8 +171,15 @@ pub(crate) async fn run(path: &Path, mem: Option<u64>, argv: &[OsString]) -> io:
         previous_peak: None,
     };
     loop {
-        let (status, peak) =
-            run_attempt(&mut session, path, &mut signals, argv, &mut request).await?;
+        let (status, peak) = run_attempt(
+            &mut session,
+            path,
+            &mut signals,
+            argv,
+            &mut request,
+            &mut enqueue_order,
+        )
+        .await?;
         match status {
             AttemptStatus::Exited(code) | AttemptStatus::Undrained(code) => return Ok(code),
             AttemptStatus::Cliff { max_attempts } if request.attempt < max_attempts => {
@@ -202,15 +210,17 @@ async fn run_attempt(
     signals: &mut Signals,
     argv: &[OsString],
     request: &mut Request,
+    enqueue_order: &mut Option<RecordedOrder>,
 ) -> io::Result<(AttemptStatus, u64)> {
     let mut waiting = Waiting {
         memory_request: request.mem,
+        enqueue_order: *enqueue_order,
         requeued: request.at_head,
         accepted: false,
     };
     let mut redeclare = false;
     let mut deadline = Instant::now() + DAEMON_RETRY;
-    let (mut connected, id, nice) = loop {
+    let (mut connected, status, command_peak) = loop {
         let declaration = Request {
             mem: waiting.memory_request,
             ..request.clone()
@@ -220,6 +230,8 @@ async fn run_attempt(
                 request: declaration,
                 pgid: None,
                 started_at: None,
+                start_order: None,
+                enqueue_order: waiting.enqueue_order,
                 exiting: false,
                 cliff_control: false,
             })
@@ -229,15 +241,7 @@ async fn run_attempt(
         let connection = tokio::select! {
             biased;
             sig = signals.recv() => return Ok((AttemptStatus::Exited(128 + sig), 0)),
-            connected = async {
-                let mut connected = match session.take() {
-                    Some(connected) => connected,
-                    None => connect(path, deadline).await?,
-                };
-                time::timeout_at(deadline, connected.send(&message)).await
-                    .map_err(|_| daemon_timeout())??;
-                Ok::<_, io::Error>(connected)
-            } => connected,
+            connected = declare_job(session, path, &message, deadline) => connected,
         };
         let mut connected = match connection {
             Err(error) if disconnected(&error) => {
@@ -247,8 +251,42 @@ async fn run_attempt(
             result => result?,
         };
         waiting.accepted = false;
-        match wait_for_grant(&mut connected, signals, &mut waiting, diagnostic).await {
-            Ok(WaitResult::Grant { id, nice }) => break (connected, id, nice),
+        match wait_for_grant(
+            &mut connected,
+            signals,
+            &mut waiting,
+            redeclare.then_some(deadline),
+            diagnostic,
+        )
+        .await
+        {
+            Ok(WaitResult::Grant { id, nice }) => {
+                request.mem = waiting.memory_request;
+                *enqueue_order = waiting.enqueue_order;
+                // The running declaration describes only this attempt.
+                request.previous_peak = None;
+                match run_granted(
+                    &mut connected,
+                    signals,
+                    argv,
+                    id,
+                    nice,
+                    path,
+                    (request, *enqueue_order),
+                )
+                .await
+                {
+                    Ok((status, peak)) => break (connected, status, peak),
+                    Err(error) if ffi::start_announcement_failed(&error) => {
+                        // The pre-exec failure proves the command did not run.
+                        if !redeclare || waiting.accepted {
+                            deadline = Instant::now() + DAEMON_RETRY;
+                        }
+                        redeclare = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             Ok(WaitResult::Cancelled(sig)) => return Ok((AttemptStatus::Exited(128 + sig), 0)),
             Err(error) if disconnected(&error) => {
                 if !redeclare || waiting.accepted {
@@ -259,12 +297,6 @@ async fn run_attempt(
             Err(error) => return Err(error),
         }
     };
-    request.mem = waiting.memory_request;
-    // Accepted retries have already delivered the previous peak and now describe
-    // the current attempt. Do not send the prior completion on a running redeclaration.
-    request.previous_peak = None;
-    let (status, command_peak) =
-        run_granted(&mut connected, signals, argv, id, nice, path, request).await?;
     let code = match status {
         AttemptStatus::Exited(code) => code,
         AttemptStatus::Cliff { max_attempts } if request.attempt < max_attempts => {
@@ -274,20 +306,36 @@ async fn run_attempt(
         AttemptStatus::Cliff { .. } => KILLED,
         AttemptStatus::Undrained(_) => return Ok((status, command_peak)),
     };
-    let peak = report_done(&mut connected, code, command_peak).await;
-    if let Some(request) = waiting.memory_request
-        && let Some(warning) = peak_warning(peak, request)
-    {
-        diagnostic(warning);
-    }
+    let peak = report_done(&mut connected, code, command_peak, waiting.memory_request).await;
     Ok((status, peak))
+}
+
+async fn declare_job(
+    reused: &mut Option<Session>,
+    path: &Path,
+    message: &ClientMessage,
+    deadline: Instant,
+) -> io::Result<Session> {
+    let mut session = match reused.take() {
+        Some(session) => session,
+        None => connect(path, deadline).await?,
+    };
+    time::timeout_at(deadline, session.send(message))
+        .await
+        .map_err(|_| daemon_timeout())??;
+    Ok(session)
 }
 
 fn peak_warning(peak: u64, request: u64) -> Option<String> {
     (peak > request).then(|| format!("peak {} > request {}", memory(peak), memory(request)))
 }
 
-async fn report_done(session: &mut Session, exit: i32, command_peak: u64) -> u64 {
+async fn report_done(
+    session: &mut Session,
+    exit: i32,
+    command_peak: u64,
+    memory_request: Option<u64>,
+) -> u64 {
     // A stalled or disconnected daemon cannot change the command's exit status.
     let result = time::timeout(Config::default().tick, async {
         session
@@ -302,16 +350,21 @@ async fn report_done(session: &mut Session, exit: i32, command_peak: u64) -> u64
                 | DaemonMessage::CliffKill { .. }
                 | DaemonMessage::PrepareGroup { .. }
                 | DaemonMessage::ExitAcknowledged
-                | DaemonMessage::FrozenHeartbeat { .. } => {}
+                | DaemonMessage::FrozenHeartbeat { .. }
+                | DaemonMessage::StartedRecorded { .. } => {}
                 reply => break Ok(reply),
             }
         }
     })
     .await;
-    match result {
+    let peak = match result {
         Ok(Ok::<_, io::Error>(DaemonMessage::Finished { peak })) => command_peak.max(peak),
         _ => command_peak,
+    };
+    if let Some(warning) = memory_request.and_then(|request| peak_warning(peak, request)) {
+        diagnostic(warning);
     }
+    peak
 }
 
 enum WaitResult {
@@ -321,6 +374,7 @@ enum WaitResult {
 
 struct Waiting {
     memory_request: Option<u64>,
+    enqueue_order: Option<RecordedOrder>,
     requeued: bool,
     accepted: bool,
 }
@@ -329,6 +383,7 @@ async fn wait_for_grant(
     session: &mut Session,
     signals: &mut Signals,
     waiting: &mut Waiting,
+    recovery_deadline: Option<Instant>,
     mut report: impl FnMut(String),
 ) -> io::Result<WaitResult> {
     let started = Instant::now();
@@ -344,7 +399,7 @@ async fn wait_for_grant(
                 return Ok(WaitResult::Cancelled(sig));
             }
             message = session.receive() => match message? {
-                DaemonMessage::Accepted { mem, previous_peak } => {
+                DaemonMessage::Accepted { mem, previous_peak, enqueue_order } => {
                     if std::mem::take(&mut waiting.requeued) {
                         if let Some(warning) = previous_peak.and_then(|peak| peak_warning(peak, mem)) {
                             report(warning);
@@ -354,6 +409,7 @@ async fn wait_for_grant(
                         report(format!("no --mem specified, requesting {}", memory(mem)));
                     }
                     waiting.memory_request = Some(mem);
+                    waiting.enqueue_order = enqueue_order.or(waiting.enqueue_order);
                     waiting.accepted = true;
                 }
                 DaemonMessage::FrozenHeartbeat { .. } if waiting.requeued => {}
@@ -381,6 +437,7 @@ async fn wait_for_grant(
                 DaemonMessage::Refused { message } => return Err(io::Error::new(io::ErrorKind::PermissionDenied, message)),
                 _ => return Err(io::Error::other("unexpected reply while waiting for grant")),
             },
+            () = at(recovery_deadline), if !waiting.accepted => return Err(daemon_timeout()),
             _ = heartbeat.tick() => {
                 if let Some(position) = position {
                     report(format!("still waiting: {}s elapsed, position {position}", started.elapsed().as_secs()));
@@ -565,7 +622,7 @@ async fn run_granted(
     id: u64,
     nice: u8,
     path: &Path,
-    request: &Request,
+    declaration: (&Request, Option<RecordedOrder>),
 ) -> io::Result<(AttemptStatus, u64)> {
     // Subscribe before spawn so even a command that exits immediately wakes the waiter.
     let child_exit = signal(SignalKind::child())?;
@@ -580,6 +637,7 @@ async fn run_granted(
     );
     let child = match tokio::process::Command::from(command).spawn() {
         Ok(child) => child,
+        Err(error) if ffi::start_announcement_failed(&error) => return Err(error),
         Err(error) => return Ok((AttemptStatus::Exited(exec_error(&error)), 0)),
     };
     let pgid = child
@@ -588,13 +646,13 @@ async fn run_granted(
         .ok_or_else(|| io::Error::other("spawned command has no process group"))?;
     let job = RunningJob {
         pgid,
-        attempt: request.attempt,
+        attempt: declaration.0.attempt,
         frozen: false,
         exit: Exit::Running,
         last_control: 0,
         prepared: None,
     };
-    Ok(wait_for_child(session, signals, child, child_exit, job, path, request).await)
+    Ok(wait_for_child(session, signals, child, child_exit, job, path, declaration).await)
 }
 
 enum GroupExit {
@@ -673,13 +731,14 @@ async fn wait_for_child(
     mut child_exit: Signal,
     mut job: RunningJob,
     path: &Path,
-    request: &Request,
+    (request, enqueue_order): (&Request, Option<RecordedOrder>),
 ) -> (AttemptStatus, u64) {
     let (mut notices, flushed) = brake_notices();
     let started_at = protocol::timestamp(SystemTime::now());
     let mut connected = true;
     let mut retry = None;
     let mut recovered = true;
+    let mut start_order = None;
     let mut observe_exit = true;
     let result = loop {
         if observe_exit {
@@ -733,10 +792,15 @@ async fn wait_for_child(
                             request: request.clone(),
                             pgid: Some(job.pgid),
                             started_at: Some(started_at),
+                            start_order,
+                            enqueue_order,
                             exiting: !matches!(job.exit, Exit::Running),
                             cliff_control: true,
                         });
-                        connected = send_running(&mut replacement, &message).await;
+                        connected = matches!(
+                            time::timeout_at(retry.expect("recovery deadline"), replacement.send(&message)).await,
+                            Ok(Ok(()))
+                        );
                         if connected {
                             job.last_control = 0;
                             job.prepared = None;
@@ -754,6 +818,7 @@ async fn wait_for_child(
                 }
             }
             message = session.receive(), if connected => match message {
+                Ok(DaemonMessage::StartedRecorded { order }) => { start_order = Some(order); }
                 Ok(DaemonMessage::Accepted { .. }) => {
                     recovered = true;
                     retry = None;
@@ -789,6 +854,11 @@ async fn wait_for_child(
                 }
                 _ => connected = false,
             },
+            () = at(retry), if connected && !recovered => {
+                notices.report(daemon_timeout().to_string());
+                connected = false;
+                retry = None;
+            }
             () = at(exit_deadline) => {
                 connected = false;
             }
@@ -932,7 +1002,7 @@ mod tests {
                 child_exit,
                 job,
                 Path::new("/unused"),
-                &request,
+                (&request, None),
             ),
         )
         .await
@@ -978,6 +1048,141 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_waiting_redeclaration_times_out_if_the_peer_does_not_accept_it() {
+        let directory = tempfile::tempdir_in("/tmp").expect("temporary socket directory");
+        let path = directory.path().join("test.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("fake daemon");
+        let argv = [OsString::from("/bin/true")];
+        let client = run(&path, Some(1), &argv);
+        let fake_daemon = async {
+            for recovering in [false, true] {
+                let (mut socket, _) = listener.accept().await.expect("client");
+                let (read, mut writer) = socket.split();
+                let mut reader = BufReader::new(read);
+                let mut frame = Frame::default();
+                let hello: ClientMessage = frame
+                    .read(&mut reader)
+                    .await
+                    .expect("read hello")
+                    .expect("hello");
+                assert!(matches!(hello, ClientMessage::Hello { v: VERSION }));
+                protocol::send(&mut writer, &DaemonMessage::Welcome { v: VERSION })
+                    .await
+                    .expect("welcome");
+                let message: ClientMessage = frame
+                    .read(&mut reader)
+                    .await
+                    .expect("read declaration")
+                    .expect("declaration");
+                if recovering {
+                    assert!(matches!(message, ClientMessage::Redeclare(_)));
+                    std::future::pending::<()>().await;
+                } else {
+                    assert!(matches!(message, ClientMessage::Request(_)));
+                }
+            }
+        };
+        let outcome = time::timeout(DAEMON_RETRY + Duration::from_secs(1), async {
+            tokio::select! { result = client => result, () = fake_daemon => unreachable!() }
+        })
+        .await
+        .expect("client owns the recovery deadline")
+        .expect_err("unaccepted redeclaration");
+        assert_eq!(outcome.kind(), io::ErrorKind::TimedOut);
+        assert!(outcome.to_string().contains("run maq service install"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_redeclaration_times_out_without_interrupting_its_command() {
+        let directory = tempfile::tempdir_in("/tmp").expect("temporary socket directory");
+        let path = directory.path().join("test.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("replacement daemon");
+        let (old, old_peer) = UnixStream::pair().expect("old connection");
+        let (reader, writer) = old.into_split();
+        let mut session = Session {
+            reader: BufReader::new(reader),
+            writer,
+            frame: Frame::default(),
+        };
+        let mut signals = Signals::new().expect("signals");
+        let child_exit = signal(SignalKind::child()).expect("child signal");
+        let mut command = Command::new("/bin/cat");
+        command.stdin(std::process::Stdio::piped()).process_group(0);
+        let mut child = tokio::process::Command::from(command)
+            .spawn()
+            .expect("fixture child");
+        let input = child.stdin.take().expect("keep child alive");
+        let pgid = i32::try_from(child.id().expect("child PID")).expect("Darwin PID");
+        let job = RunningJob {
+            pgid,
+            attempt: 1,
+            frozen: false,
+            exit: Exit::Running,
+            last_control: 0,
+            prepared: None,
+        };
+        let request = Request {
+            mem: Some(1),
+            enqueued_at: 0,
+            cwd: std::ffi::OsStr::new("/").into(),
+            argv: vec![std::ffi::OsStr::new("/bin/cat").into()],
+            attempt: 1,
+            at_head: false,
+            previous_peak: None,
+        };
+        drop(old_peer);
+        let client = wait_for_child(
+            &mut session,
+            &mut signals,
+            child,
+            child_exit,
+            job,
+            &path,
+            (&request, None),
+        );
+        let fake_daemon = async {
+            let (mut socket, _) = listener.accept().await.expect("reconnecting client");
+            let (read, mut writer) = socket.split();
+            let mut reader = BufReader::new(read);
+            let mut frame = Frame::default();
+            let hello: ClientMessage = frame
+                .read(&mut reader)
+                .await
+                .expect("hello read")
+                .expect("hello");
+            assert!(matches!(hello, ClientMessage::Hello { .. }));
+            protocol::send(&mut writer, &DaemonMessage::Welcome { v: VERSION })
+                .await
+                .expect("welcome");
+            let message: ClientMessage = frame
+                .read(&mut reader)
+                .await
+                .expect("redeclaration read")
+                .expect("redeclaration");
+            assert!(
+                matches!(message, ClientMessage::Redeclare(declaration) if declaration.pgid == Some(pgid))
+            );
+            let end: Option<ClientMessage> = time::timeout(
+                DAEMON_RETRY + Duration::from_secs(1),
+                frame.read(&mut reader),
+            )
+            .await
+            .expect("client closes the stalled recovery")
+            .expect("close stalled session");
+            assert!(end.is_none());
+            assert!(!ffi::child_has_exited(pgid).expect("check running command"));
+        };
+        let ((), (status, _)) = tokio::join!(
+            async {
+                fake_daemon.await;
+                drop(input);
+            },
+            client
+        );
+        assert!(matches!(status, AttemptStatus::Exited(0)));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn missing_socket_retries_for_thirty_seconds() {
         let started = Instant::now();
         let error = connect(
@@ -990,7 +1195,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(30));
         assert_eq!(
             error.to_string(),
-            "daemon not running, run maq service install"
+            "daemon did not respond, run maq service install"
         );
     }
 
@@ -1007,12 +1212,19 @@ mod tests {
         let (reports, mut emitted) = tokio::sync::mpsc::unbounded_channel();
         let mut waiting = Waiting {
             memory_request: Some(1),
+            enqueue_order: None,
             requeued: false,
             accepted: false,
         };
-        let wait = wait_for_grant(&mut session, &mut signals, &mut waiting, move |message| {
-            reports.send(message).expect("report reader");
-        });
+        let wait = wait_for_grant(
+            &mut session,
+            &mut signals,
+            &mut waiting,
+            None,
+            move |message| {
+                reports.send(message).expect("report reader");
+            },
+        );
         let daemon = async {
             protocol::send(
                 &mut peer,

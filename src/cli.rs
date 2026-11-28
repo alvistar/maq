@@ -109,5 +109,9 @@ pub(crate) fn home() -> io::Result<PathBuf> {
 }
 
 pub(crate) fn application_support() -> io::Result<PathBuf> {
-    Ok(home()?.join("Library/Application Support/maq"))
+    Ok(support_directory(&home()?))
+}
+
+pub(crate) fn support_directory(home: &std::path::Path) -> PathBuf {
+    home.join("Library/Application Support/maq")
 }

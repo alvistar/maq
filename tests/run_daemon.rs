@@ -1215,6 +1215,7 @@ impl Drop for Daemon {
         let _ = fs::remove_file(self.socket.with_extension("sock.lock"));
         let config_dir = self.dir.join("Library/Application Support/maq");
         let _ = fs::remove_file(config_dir.join("config.toml"));
+        let _ = fs::remove_file(config_dir.join("service.lock"));
         let _ = fs::remove_dir(config_dir);
         let _ = fs::remove_dir(self.dir.join("Library/Application Support"));
         let _ = fs::remove_dir(self.dir.join("Library"));
@@ -1489,7 +1490,7 @@ fn orphan_and_lingering_groups_keep_reservations_until_their_processes_exit() {
 
 #[test]
 fn previous_protocol_connects_and_older_client_exits_125() {
-    let daemon = Daemon::start();
+    let daemon = Daemon::start_configured("restart_wait = \"10s\"");
     for (version, response) in [
         (2, "welcome"),
         (1, "welcome"),
@@ -1505,6 +1506,23 @@ fn previous_protocol_connects_and_older_client_exits_125() {
         assert_eq!(reply["type"], response);
         if response == "welcome" {
             assert_eq!(reply["v"], version);
+            if version == 1 {
+                send_brake_frame(
+                    &mut wire,
+                    &serde_json::json!({
+                        "type":"request","mem":201,"enqueued_at":1,"cwd":"/legacy",
+                        "argv":["/bin/true"],"attempt":1,"at_head":false
+                    }),
+                );
+                let accepted = read_brake_frame(&mut wire);
+                assert_eq!(accepted["type"], "accepted");
+                assert_eq!(accepted["mem"], 201);
+                send_brake_frame(&mut wire, &serde_json::json!({"type":"status"}));
+                let jobs = read_brake_frame(&mut wire);
+                assert_eq!(jobs["jobs"][0]["cwd"], "/legacy");
+                assert_eq!(jobs["jobs"][0]["state"], "waiting");
+                assert_eq!(read_brake_frame(&mut wire)["type"], "status_end");
+            }
         } else {
             assert!(
                 reply["message"]
@@ -1565,10 +1583,28 @@ fn argv_and_cwd_keep_their_bytes_in_json_and_escaped_text() {
     assert_eq!(job["command"][1]["hex"], expected_hex);
     assert_eq!(job["command"][2], "valid 雪\t\\xFF");
     assert!(job["cwd"].as_str().unwrap_or_default().ends_with("/cwd 雪"));
+    let mut raw = BufReader::new(UnixStream::connect(&daemon.socket).expect("tagged cwd peer"));
+    raw.get_ref()
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    send_brake_frame(&mut raw, &serde_json::json!({"type":"hello","v":2}));
+    assert_eq!(read_brake_frame(&mut raw)["type"], "welcome");
+    send_brake_frame(
+        &mut raw,
+        &serde_json::json!({
+            "type":"request","mem":1_073_741_824,"enqueued_at":1,"cwd":{"hex":"2f64ff"},
+            "argv":["tagged cwd fixture"],"attempt":1,"at_head":false
+        }),
+    );
+    assert_eq!(read_brake_frame(&mut raw)["type"], "accepted");
+    assert_eq!(
+        status_jobs(&daemon)[1]["cwd"],
+        serde_json::json!({"hex":"2f64ff"})
+    );
     let text = daemon.maq().arg("status").output().expect("text status");
     let text = String::from_utf8(text.stdout).expect("UTF-8 status");
-    assert!(text.contains(r"\xff"), "{text}");
-    assert_eq!(text.lines().count(), 3, "{text}");
+    assert!(text.contains(r#"b"\x2f\x64\xff""#), "{text}");
+    assert_eq!(text.lines().count(), 4, "{text}");
     waiting.release();
     waiting.signal("-TERM");
     assert_eq!(waiting.finish().status.code(), Some(143));
@@ -1609,4 +1645,118 @@ fn client_keeps_waiting_when_it_receives_an_unknown_reason() {
     assert_eq!(read_brake_frame(&mut wire)["type"], "cancel");
     assert_eq!(job.finish().status.code(), Some(143));
     fs::remove_file(path).expect("remove fake socket");
+}
+
+#[test]
+fn a_failed_start_announcement_redeclares_without_running_the_command_twice() {
+    let daemon = Daemon::start();
+    let path = daemon.dir.join("start.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("fake daemon");
+    let job = Job::start(daemon.maq().env("MAQ_SOCKET", &path).args([
+        "run",
+        "--mem",
+        "1G",
+        "--",
+        "/bin/echo",
+        "ran once",
+    ]));
+    let mut wire = connect_fake_peer(&listener);
+    let initial = read_brake_frame(&mut wire);
+    assert_eq!(initial["type"], "request");
+    // Closing the daemon's entire connection as one operation after buffering
+    // the Grant leaves the client with a readable Grant and a dead write path.
+    let client_pid = job.child.as_ref().expect("client").id();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-STOP", &client_pid.to_string()])
+            .status()
+            .expect("suspend client")
+            .success()
+    );
+    send_brake_frame(
+        &mut wire,
+        &serde_json::json!({"type":"grant","id":4,"nice":0}),
+    );
+    drop(wire);
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-CONT", &client_pid.to_string()])
+            .status()
+            .expect("resume client")
+            .success()
+    );
+
+    let mut wire = connect_fake_peer(&listener);
+    let declaration = read_brake_frame(&mut wire);
+    assert_eq!(declaration["type"], "redeclare");
+    assert_eq!(declaration["enqueued_at"], initial["enqueued_at"]);
+    assert_eq!(declaration["attempt"], 1);
+    assert!(declaration["pgid"].is_null());
+    send_brake_frame(
+        &mut wire,
+        &serde_json::json!({"type":"grant","id":5,"nice":0}),
+    );
+    assert_eq!(read_brake_frame(&mut wire)["type"], "started");
+    assert_eq!(read_brake_frame(&mut wire)["type"], "done");
+    send_brake_frame(&mut wire, &serde_json::json!({"type":"finished","peak":0}));
+    let output = job.finish();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"ran once\n");
+    fs::remove_file(path).expect("remove fake socket");
+}
+
+#[test]
+fn running_redeclarations_preserve_recorded_order_despite_a_reversed_reconnect() {
+    let daemon = Daemon::start_configured(
+        "restart_wait = \"5s\"\ncliff_compressor_ratio = 0.00001\ncliff_kill_interval = \"0s\"",
+    );
+    let mut wires = Vec::new();
+    for (pgid, index) in [(2002, 2), (2001, 1)] {
+        let mut wire = BufReader::new(UnixStream::connect(&daemon.socket).expect("connect"));
+        wire.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        send_brake_frame(&mut wire, &serde_json::json!({"type":"hello","v":2}));
+        assert_eq!(read_brake_frame(&mut wire)["type"], "welcome");
+        send_brake_frame(
+            &mut wire,
+            &serde_json::json!({
+                "type":"redeclare","mem":1024,"enqueued_at":0,"argv":["fake"],"cwd":"/",
+                "attempt":1,"at_head":false,"pgid":pgid,"started_at":10,"cliff_control":true,
+                "start_order":{"epoch":1,"index":index}
+            }),
+        );
+        assert_eq!(read_brake_frame(&mut wire)["type"], "accepted");
+        assert_eq!(read_brake_frame(&mut wire)["type"], "started_recorded");
+        wires.push(wire);
+    }
+    // The newer, second-recorded job reconnected first. It must be the victim.
+    // The fake peers never acknowledge readiness or signal any process group.
+    assert_eq!(read_brake_frame(&mut wires[0])["type"], "prepare_group");
+}
+
+#[test]
+fn waiting_redeclarations_preserve_order_when_enqueue_times_tie() {
+    let daemon = Daemon::start_configured("restart_wait = \"10s\"");
+    let mut connections = Vec::new();
+    for (name, index) in [("second", 2), ("first", 1)] {
+        let mut wire = BufReader::new(UnixStream::connect(&daemon.socket).expect("connect"));
+        wire.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        send_brake_frame(&mut wire, &serde_json::json!({"type":"hello","v":2}));
+        assert_eq!(read_brake_frame(&mut wire)["type"], "welcome");
+        send_brake_frame(
+            &mut wire,
+            &serde_json::json!({
+                "type":"redeclare","mem":1024,"enqueued_at":10,"argv":[name],"cwd":"/",
+                "attempt":1,"at_head":false,"enqueue_order":{"epoch":1,"index":index}
+            }),
+        );
+        assert_eq!(read_brake_frame(&mut wire)["type"], "accepted");
+        connections.push(wire);
+    }
+    let jobs = status_jobs(&daemon);
+    assert_eq!(jobs[0]["command"][0], "first");
+    assert_eq!(jobs[1]["command"][0], "second");
 }

@@ -10,7 +10,9 @@ tags:
 - root
 - socket
 sources: []
-code_refs: []
+code_refs:
+- src/service.rs
+- src/daemon.rs
 last_updated: 2026-11-28
 stale_after: 2027-05-28
 ---
@@ -23,7 +25,9 @@ membrake runs as a root LaunchDaemon with a 0666 socket. maq only reads the foot
 - Root LaunchDaemon — more power than the job needs, and a socket any user can reach.
 - User LaunchAgent.
 ## Decision Outcome
-Chosen option: user LaunchAgent, label `maq`, socket mode 0600, peer checked with `getpeereid`. `maq service install` writes the plist; the Homebrew formula has no service block.
+Chosen option: user LaunchAgent, label `maq`, socket mode 0600, peer checked with `getpeereid`. `maq service install` writes the plist; the Homebrew formula has no service block. Serialize plist and launchd
+changes under one lock. A plist rename alone cannot keep a concurrent uninstall
+from racing bootstrap and leaving a loaded service without its plist.
 ### Confirmation
 The daemon refuses a peer whose uid differs from its own.
 ## Related
