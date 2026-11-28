@@ -16,3 +16,10 @@ jobs:
       - uses: jdx/mise-action@v5
       - run: prek run --all-files --show-diff-on-failure
       - run: prek run --all-files --hook-stage manual
+  miri:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal --component miri
+      # Socket, subprocess and terminal behavior is exercised by the native job.
+      - run: cargo +nightly miri test --locked --bin maq queue::tests

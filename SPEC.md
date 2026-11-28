@@ -55,7 +55,8 @@ per command: `--mem 12G -- ./rules.sh -j 3` declares the sum of what the script 
 ### `maq status [--json]`
 
 Lists the queue: id, state (`waiting`, `running`, `frozen`, `orphan`), memory request, reservation,
-current footprint, wait time, attempt, cwd, command. `--json` gives the same fields plus `cpu_seconds`
+current footprint, wait time in milliseconds, attempt, cwd, command. A granted job holds its
+reservation while it waits to report `started`. `--json` gives the same fields plus `cpu_seconds`
 (user + system time summed over the job's process group, evidence only).
 
 ### `maq service install | uninstall`
@@ -96,7 +97,10 @@ For INT, TERM and HUP:
 - **Running:** forward the signal to the command's process group, wait, exit with the command's code.
 - **Frozen:** forward the signal, then SIGCONT so it is delivered; the daemon does not freeze a job that
   is exiting.
-- **Second Ctrl-C** while the command exits: SIGKILL to the group.
+- A second INT, TERM or HUP addressed to `maq run` while the command exits sends SIGKILL to the group.
+- When the caller owns the foreground of its controlling TTY, `maq run` gives that foreground
+  to the command's process group while it runs. Keyboard Ctrl-C then reaches the command's
+  group directly through the terminal.
 
 ## 6. Wire protocol
 
@@ -108,19 +112,24 @@ Client → daemon:
 | type | fields |
 |---|---|
 | `hello` | `v` (integer protocol version) |
-| `request` | `mem` (bytes), `enqueued_at`, `cwd`, `argv`, `attempt`, `at_head` |
+| `request` | `mem` (bytes, or null or absent to use the default), `enqueued_at` (Unix time in milliseconds), `cwd`, `argv`, `attempt`, `at_head` |
 | `started` | `pgid` |
 | `redeclare` | `pgid` (absent while waiting), `mem`, `enqueued_at`, `attempt` |
 | `done` | `exit`, `peak` |
 | `cancel` | — |
+| `status` | — |
 
 Daemon → client:
 
 | type | fields |
 |---|---|
 | `welcome` | `v` |
+| `accepted` | `mem` (the resolved request in bytes) |
 | `state` | `state`, `reason`, `position`, `need`, `free` (drives the `maq:` lines) |
-| `grant` | — |
+| `grant` | `id` (the job id for `MAQ_JOB`), `nice` (the configured priority adjustment) |
+| `status` | `jobs` (entries from the queue snapshot, in display order) |
+| `status_end` | — |
+| `refused` | `message` |
 | `frozen` / `resumed` | — |
 | `cliff_kill` | `attempt` |
 

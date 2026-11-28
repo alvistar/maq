@@ -15,11 +15,11 @@ stale_after: 2027-02-28
 # Project state — the evidence
 
 **Working:**
-- 2026-11-28: repository created with `SPEC.md`, prek hooks, the macOS CI job and this bundle; `src/main.rs` is the `cargo init` placeholder.
+- 2026-11-28: the native tests in `tests/run_daemon.rs` exercised the binary through a temporary socket, including contention, status, and signal delivery. Admission at the head limit was exercised with an injected time in `src/queue.rs`.
 - 2026-11-28: `dist plan` and a local Apple Silicon build produced the expected archive and a formula without a `service` block. The release workflow checks the version before planning. See [regenerate-release-workflow](/playbooks/regenerate-release-workflow.md) for the patch and verification.
 
 **Not yet built:**
-- The remaining v1 work is specified in `SPEC.md` from the wayfinder map in `alvistar/guardrails` (issue 3, closed tickets 7–21). Owed before the first release: working `maq run`, write access to `alvistar/homebrew-tap`, and a real release run.
+- The remaining v1 work is specified in `SPEC.md` from the wayfinder map in `alvistar/guardrails` (issue 3, closed tickets 7–21). The first release still needs write access to `alvistar/homebrew-tap` and a real release run.
 - Unmeasured numbers to tune after v1 runs: the cliff margin in seconds, whether 90 % compressor ratio is early enough, the 1.25 / 10 s gate and resume values ([cliff signal](https://github.com/alvistar/guardrails/issues/18), [brake parameters](https://github.com/alvistar/guardrails/issues/19)).
 
 **Known issues:**
