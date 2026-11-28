@@ -11,6 +11,9 @@ tags:
 sources: []
 code_refs:
 - mise.toml
+- src/cli.rs
+- src/daemon.rs
+- tests/run_daemon.rs
 last_updated: 2026-11-28
 stale_after: 2027-05-28
 ---
@@ -29,7 +32,13 @@ stale_after: 2027-05-28
 2. `mise exec -- prek install` (the hook lives in the git common dir, so every worktree gets it)
 3. The check command in CLAUDE.md.
 
-[TO BE DETERMINED — populate after first implementation]: how to run a development daemon on its own socket beside an installed one.
+For development, set `MAQ_SOCKET` to a socket path in a private temporary
+directory before starting the daemon. Use the same value for the client. Pick a
+short path to fit Darwin's Unix socket address and shut down the daemon with
+INT or TERM so it removes the socket.
+
+Run the integration tests with `cargo test --test run_daemon`. The tests start
+their own daemons and sockets beside any installed instance.
 
 ## Environment Variables
 
