@@ -51,3 +51,4 @@ Rules the gate enforces: at least one `## Related` link (a row here does not con
 ## Index
 - [read-macos-memory-counters](/playbooks/read-macos-memory-counters.md) — Which call gives nc/c, the pressure level, a job's footprint and the cliff counters, and the traps measured in each on macOS 26.
 - [load-test-the-brake](/playbooks/load-test-the-brake.md) — Drive nc/c down with incompressible memory hogs to watch maq freeze, resume and kill, as the Buck2 prototype did.
+- [regenerate-release-workflow](/playbooks/regenerate-release-workflow.md) — Regenerate the dist workflow while keeping the version gate ahead of release planning.

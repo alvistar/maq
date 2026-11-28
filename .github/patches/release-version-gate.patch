@@ -1,0 +1,222 @@
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -61,4 +61,6 @@
+           persist-credentials: false
+           submodules: recursive
++      - name: Check VERSION against Cargo and the release tag
++        run: bash .github/scripts/check-release-version.sh
+       - name: Install dist
+         # we specify bash to get pipefail; it guards against the `curl` command
+@@ -71,4 +73,5 @@
+           name: cargo-dist-cache
+           path: ~/.cargo/bin/dist
++          overwrite: true
+       # sure would be cool if github gave us proper conditionals...
+       # so here's a doubly-nested ternary-via-truthiness to try to provide the best possible
+@@ -87,4 +90,5 @@
+           name: artifacts-plan-dist-manifest
+           path: plan-dist-manifest.json
++          overwrite: true
+
+   # Build and packages all the platform-specific things
+@@ -126,5 +130,5 @@
+           if ! command -v cargo > /dev/null 2>&1; then
+             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+-            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
++            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+           fi
+       - name: Install dist
+@@ -153,7 +157,9 @@
+         run: |
+           # Parse out what we just built and upload it to scratch storage
+-          echo "paths<<EOF" >> "$GITHUB_OUTPUT"
+-          dist print-upload-files-from-manifest --manifest dist-manifest.json >> "$GITHUB_OUTPUT"
+-          echo "EOF" >> "$GITHUB_OUTPUT"
++          {
++            echo "paths<<EOF"
++            dist print-upload-files-from-manifest --manifest dist-manifest.json
++            echo "EOF"
++          } >> "$GITHUB_OUTPUT"
+
+           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
+@@ -162,4 +168,5 @@
+         with:
+           name: artifacts-build-local-${{ join(matrix.targets, '_') }}
++          overwrite: true
+           path: |
+             ${{ steps.cargo-dist.outputs.paths }}
+@@ -200,7 +207,9 @@
+
+           # Parse out what we just built and upload it to scratch storage
+-          echo "paths<<EOF" >> "$GITHUB_OUTPUT"
+-          jq --raw-output ".upload_files[]" dist-manifest.json >> "$GITHUB_OUTPUT"
+-          echo "EOF" >> "$GITHUB_OUTPUT"
++          {
++            echo "paths<<EOF"
++            jq --raw-output ".upload_files[]" dist-manifest.json
++            echo "EOF"
++          } >> "$GITHUB_OUTPUT"
+
+           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
+@@ -209,4 +218,5 @@
+         with:
+           name: artifacts-build-global
++          overwrite: true
+           path: |
+             ${{ steps.cargo-dist.outputs.paths }}
+@@ -256,4 +266,5 @@
+           name: artifacts-dist-manifest
+           path: dist-manifest.json
++          overwrite: true
+       # Create a GitHub Release while uploading all files to it
+       - name: "Download GitHub Artifacts"
+@@ -267,15 +278,68 @@
+           # Remove the granular manifests
+           rm -f artifacts/*-dist-manifest.json
++      - name: Check release assets
++        shell: bash
++        run: |
++          assets=$(jq -er '.releases[].artifacts[]' dist-manifest.json)
++          while IFS= read -r asset; do
++            if [[ ! -s "artifacts/$asset" ]]; then
++              printf 'Release asset missing or empty: %s\n' "$asset" >&2
++              exit 1
++            fi
++          done <<< "$assets"
+       - name: Create GitHub Release
+         env:
++          RELEASE_TAG: "${{ needs.plan.outputs.tag }}"
+           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
+           ANNOUNCEMENT_TITLE: "${{ fromJson(steps.host.outputs.manifest).announcement_title }}"
+           ANNOUNCEMENT_BODY: "${{ fromJson(steps.host.outputs.manifest).announcement_github_body }}"
+-          RELEASE_COMMIT: "${{ github.sha }}"
+-        run: |
+-          # Write and read notes from a file to avoid quoting breaking things
+-          echo "$ANNOUNCEMENT_BODY" > $RUNNER_TEMP/notes.txt
+-
+-          gh release create "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
++        shell: bash
++        run: |
++          ref="refs/tags/$RELEASE_TAG"
++          refs=$(git ls-remote --exit-code origin "$ref" "$ref^{}")
++          # An annotated tag has a second, peeled reference to its commit.
++          commit=$(awk '/\^\{\}$/ { print $1; peeled=1 } !peeled { direct=$1 } END { if (!peeled) print direct }' <<< "$refs")
++          if [[ "$commit" != "$(git rev-parse HEAD)" ]]; then
++            printf 'Release tag %s no longer points to the checked-out commit.\n' "$RELEASE_TAG" >&2
++            exit 1
++          fi
++
++          endpoint="repos/{owner}/{repo}/releases/tags/$RELEASE_TAG"
++          assets=(artifacts/*)
++          flags=()
++          prerelease=false
++          if [[ -n "$PRERELEASE_FLAG" ]]; then
++            flags+=("$PRERELEASE_FLAG")
++            prerelease=true
++          fi
++          if ! published=$(gh api "$endpoint" 2>&1); then
++            if [[ "$published" != *"(HTTP 404)"* ]]; then
++              printf '%s\n' "$published" >&2
++              exit 1
++            fi
++            printf '%s\n' "$ANNOUNCEMENT_BODY" > "$RUNNER_TEMP/notes.txt"
++            if gh release create "$RELEASE_TAG" --verify-tag "${flags[@]}" --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" "${assets[@]}"; then
++              exit 0
++            fi
++            # The server may have published the release before the client lost its response.
++            published=$(gh api "$endpoint")
++          fi
++
++          if ! jq -e --arg tag "$RELEASE_TAG" --argjson prerelease "$prerelease" --argjson count "${#assets[@]}" \
++            '.tag_name == $tag and .draft == false and .prerelease == $prerelease and (.assets | length) == $count' \
++            <<< "$published" > /dev/null; then
++            printf 'Existing release %s does not match this publication.\n' "$RELEASE_TAG" >&2
++            exit 1
++          fi
++          for asset in "${assets[@]}"; do
++            digest=$(shasum -a 256 "$asset")
++            if ! jq -e --arg name "${asset##*/}" --arg digest "sha256:${digest%% *}" \
++              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' \
++              <<< "$published" > /dev/null; then
++              printf 'Published asset does not match: %s\n' "${asset##*/}" >&2
++              exit 1
++            fi
++          done
++          printf 'Release %s already contains the expected assets.\n' "$RELEASE_TAG"
+
+   publish-homebrew-formula:
+@@ -300,28 +364,50 @@
+         uses: actions/download-artifact@v8
+         with:
+-          pattern: artifacts-*
+-          path: Formula/
+-          merge-multiple: true
+-      # This is extra complex because you can make your Formula name not match your app name
+-      # so we need to find releases with a *.rb file, and publish with that filename.
++          name: artifacts-build-global
++          path: release-formula/
+       - name: Commit formula files
+-        run: |
+-          git config --global user.name "${GITHUB_USER}"
+-          git config --global user.email "${GITHUB_EMAIL}"
+-
+-          for release in $(echo "$PLAN" | jq --compact-output '.releases[] | select([.artifacts[] | endswith(".rb")] | any)'); do
+-            filename=$(echo "$release" | jq '.artifacts[] | select(endswith(".rb"))' --raw-output)
+-            name=$(echo "$filename" | sed "s/\.rb$//")
+-            version=$(echo "$release" | jq .app_version --raw-output)
+-
+-            export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+-            brew update
+-            # We avoid reformatting user-provided data such as the app description and homepage.
+-            brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix "Formula/${filename}" || true
+-
+-            git add "Formula/${filename}"
+-            git commit -m "${name} ${version}"
+-          done
+-          git push
++        shell: bash
++        run: |
++          formula=Formula/maq.rb
++          candidate=release-formula/maq.rb
++          version=$(jq -er '.releases[] | select(.artifacts | index("maq.rb")) | .app_version' <<< "$PLAN")
++          stable_version='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
++          formula_version() {
++            sed -nE 's/^[[:blank:]]*version[[:blank:]]+"([0-9]+\.[0-9]+\.[0-9]+)"[[:blank:]]*$/\1/p'
++          }
++          if [[ ! -s "$candidate" || ! "$version" =~ $stable_version || "$(formula_version < "$candidate")" != "$version" ]]; then
++            printf 'Downloaded formula does not declare the planned stable version %s.\n' "$version" >&2
++            exit 1
++          fi
++
++          published=""
++          tracked_formula=$(git ls-tree --name-only HEAD -- "$formula")
++          if [[ "$tracked_formula" == "$formula" ]]; then
++            published=$(git show "HEAD:$formula" | formula_version)
++            if [[ ! "$published" =~ $stable_version ]]; then
++              printf 'Could not determine the current stable version in %s.\n' "$formula" >&2
++              exit 1
++            fi
++            newest=$(printf '%s\n' "$published" "$version" | LC_ALL=C sort -V | tail -n 1)
++            if [[ "$newest" != "$version" ]]; then
++              printf 'Refusing to downgrade the tap from %s to %s.\n' "$published" "$version" >&2
++              exit 1
++            fi
++          fi
++
++          if [[ "$published" == "$version" ]]; then
++            if git show "HEAD:$formula" | cmp -s "$candidate" -; then
++              printf 'Tap already contains the formula for %s.\n' "$version"
++              exit 0
++            fi
++            printf 'The tap already has a different formula for %s.\n' "$version" >&2
++            exit 1
++          fi
++
++          mkdir -p Formula
++          cp "$candidate" "$formula"
++          git add "$formula"
++          git -c user.name="$GITHUB_USER" -c user.email="$GITHUB_EMAIL" commit -m "maq $version"
++          git push origin HEAD
+
+   announce:
