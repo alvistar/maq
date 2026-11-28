@@ -32,10 +32,17 @@ stale_after: 2027-05-28
 2. `mise exec -- prek install` (the hook lives in the git common dir, so every worktree gets it)
 3. The check command in CLAUDE.md.
 
-For development, set `MAQ_SOCKET` to a socket path in a private temporary
-directory before starting the daemon. Use the same value for the client. Pick a
-short path to fit Darwin's Unix socket address and shut down the daemon with
-INT or TERM so it removes the socket.
+For development on 2026-11-28, an isolated daemon and its client can share a
+short `MAQ_SOCKET` in a private temporary directory. For example, run
+`scratch=$(mktemp -d /tmp/maq-dev.XXXXXX)`, then
+`HOME="$scratch" MAQ_SOCKET="$scratch/maq.sock" cargo run -- daemon`. In another
+terminal, reuse that socket with `cargo run -- status --json`. A short path fits
+Darwin's socket address. INT or TERM removes the socket. Leave the adjacent
+lock file alone while any daemon could be using it.
+
+To exercise service installation in a temporary directory, set `HOME` to that
+directory and `MAQ_SERVICE_DRY_RUN=1`. A temporary HOME alone still uses the
+current user's launchd domain.
 
 Run the integration tests with `cargo test --test run_daemon`. The tests start
 their own daemons and sockets beside any installed instance.

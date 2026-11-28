@@ -26,6 +26,22 @@ fn zero(result: libc::c_int) -> io::Result<()> {
     }
 }
 
+pub(crate) fn lock_socket(path: &std::path::Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)?;
+    // SAFETY: file owns a valid descriptor for the lifetime of the guard.
+    zero(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })
+        .map_err(|error| io::Error::other(format!("cannot lock daemon socket: {error}")))?;
+    Ok(file)
+}
+
 pub(crate) fn physical_ram() -> io::Result<u64> {
     // SAFETY: hw.memsize is a uint64_t sysctl.
     let bytes = unsafe { sysctl::<u64>(c"hw.memsize") }?;

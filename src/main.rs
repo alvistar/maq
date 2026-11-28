@@ -6,6 +6,7 @@ mod ffi;
 mod measurement;
 mod protocol;
 mod queue;
+mod service;
 
 use std::{env, io, process};
 
@@ -26,6 +27,14 @@ fn entry() -> io::Result<i32> {
     {
         return Ok(client::direct(argv));
     }
+    if let Action::Service { install } = action {
+        service::run(
+            &cli::home()?,
+            install,
+            env::var("MAQ_SERVICE_DRY_RUN").as_deref() == Ok("1"),
+        )?;
+        return Ok(0);
+    }
     let path = cli::socket_path()?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -34,9 +43,14 @@ fn entry() -> io::Result<i32> {
             match action {
                 Action::Run { mem, argv } => client::run(&path, mem, &argv).await,
                 Action::Status { json } => client::status(&path, json).await.map(|()| 0),
-                Action::Daemon => daemon::run(&path, config::Config::default())
-                    .await
-                    .map(|()| 0),
+                Action::Service { .. } => unreachable!("service runs before the socket runtime"),
+                Action::Daemon => {
+                    let config_path = cli::application_support()?.join("config.toml");
+                    let config = config::Config::load(&config_path).map_err(|error| {
+                        io::Error::other(format!("{}: {error}", config_path.display()))
+                    })?;
+                    daemon::run(&path, config).await.map(|()| 0)
+                }
             }
         })
 }

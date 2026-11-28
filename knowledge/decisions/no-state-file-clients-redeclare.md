@@ -10,7 +10,11 @@ tags:
 - recovery
 - daemon
 sources: []
-code_refs: []
+code_refs:
+- src/daemon.rs
+- src/client.rs
+- src/queue.rs
+- tests/run_daemon.rs
 last_updated: 2026-11-28
 stale_after: 2027-05-28
 ---
@@ -23,7 +27,11 @@ In the membrake trial a restart forgot running admissions. maq must survive `bre
 - A state file — can disagree with the processes that actually run, and needs recovery rules.
 - Clients re-declare.
 ## Decision Outcome
-Chosen option: each `maq run` reconnects and sends `redeclare` (pgid, request, enqueue time); a fresh daemon waits 5 s before new admissions. Accepted gap: a command whose `maq run` died with SIGKILL during the restart runs unseen.
+A fresh daemon leaves time for clients to reconstruct its queue and
+reservations. A command whose `maq run` died during the restart can run unseen.
+The empty socket lock file gives competing starts a shared inode and survives a
+crash without retaining ownership. Removing it while a daemon is active would
+let a second daemon acquire a different inode and displace the first.
 ### Consequences
 The protocol must stay readable one version back (N−1).
 ## Related

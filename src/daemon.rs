@@ -1,10 +1,10 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
@@ -16,7 +16,9 @@ use crate::client::Signals;
 use crate::config::Config;
 use crate::ffi;
 use crate::measurement::{CliffCounters, CounterReader};
-use crate::protocol::{self, ClientMessage, DaemonMessage, Frame, VERSION};
+use crate::protocol::{
+    self, ClientMessage, DaemonMessage, Frame, PREVIOUS_VERSION, Reason, VERSION,
+};
 use crate::queue::{JobId, Queue, Replies};
 
 enum Event {
@@ -48,13 +50,37 @@ pub(crate) async fn run(path: &Path, config: Config) -> io::Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let listener = UnixListener::bind(path)?;
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    // The lock file stays in place so all contenders open the same inode.
+    let _lock = ffi::lock_socket(Path::new(&lock_path))?;
+    let listener = bind(path).await?;
     let _socket = SocketFile(path.to_path_buf());
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let queue = Queue::new(config, ffi::physical_ram()?);
+    let mut queue = Queue::new(config, ffi::physical_ram()?);
     let anchor = SystemTime::now();
     let elapsed = Instant::now();
+    queue.start_recovery(anchor);
     serve(listener, queue, || anchor + elapsed.elapsed(), signals).await
+}
+
+async fn bind(path: &Path) -> io::Result<UnixListener> {
+    match UnixListener::bind(path) {
+        Err(error)
+            if error.kind() == io::ErrorKind::AddrInUse
+                && fs::symlink_metadata(path)?.file_type().is_socket() =>
+        {
+            // A previous protocol image may already be serving without this lock.
+            let probe = time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await;
+            if matches!(probe, Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused) {
+                fs::remove_file(path)?;
+                UnixListener::bind(path)
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    }
 }
 
 fn validate_daemon_user(user: libc::uid_t) -> io::Result<()> {
@@ -161,6 +187,9 @@ fn handle_event(queue: &mut Queue, event: Event, now: SystemTime) {
         Event::Message(id, ClientMessage::Request(request), replies) => {
             queue.request(id, request, replies, now);
         }
+        Event::Message(id, ClientMessage::Redeclare(declaration), replies) => {
+            queue.redeclare(id, declaration, replies, now);
+        }
         Event::Message(id, ClientMessage::Started { pgid, control }, _) => {
             queue.started(id, pgid, control);
         }
@@ -175,7 +204,7 @@ fn handle_event(queue: &mut Queue, event: Event, now: SystemTime) {
         }
         Event::Message(id, ClientMessage::ExitThawed, _) => queue.exit_thawed(id),
         Event::Message(id, ClientMessage::Done { peak, .. }, replies) => {
-            let peak = queue.done(id, peak, now);
+            let peak = queue.done(id, peak, now, ffi::group_exists);
             let _ = replies.try_send(DaemonMessage::Finished { peak });
         }
         Event::Message(_, ClientMessage::Status, replies) => {
@@ -251,9 +280,12 @@ async fn session(
     let (read, mut write) = socket.split();
     let mut reader = BufReader::new(read);
     let mut frame = Frame::requests();
-    match frame.read(&mut reader).await? {
-        Some(ClientMessage::Hello { v: VERSION }) => {
-            protocol::send(&mut write, &DaemonMessage::Welcome { v: VERSION }).await?;
+    let version = match frame.read(&mut reader).await? {
+        Some(ClientMessage::Hello {
+            v: v @ (VERSION | PREVIOUS_VERSION),
+        }) => {
+            protocol::send(&mut write, &DaemonMessage::Welcome { v }).await?;
+            v
         }
         Some(ClientMessage::Hello { .. }) => {
             return protocol::send(
@@ -265,7 +297,7 @@ async fn session(
             .await;
         }
         _ => return Ok(()),
-    }
+    };
 
     let (replies, mut outbound) = mpsc::channel(8);
     loop {
@@ -278,11 +310,16 @@ async fn session(
             }
             Some(message) = outbound.recv() => match message {
                 DaemonMessage::Status { jobs } => {
-                    for job in jobs {
+                    for mut job in jobs {
+                        if version == PREVIOUS_VERSION {
+                            job.downgrade();
+                        }
                         protocol::send(&mut write, &DaemonMessage::Status { jobs: vec![job] }).await?;
                     }
                     protocol::send(&mut write, &DaemonMessage::StatusEnd).await?;
                 }
+                DaemonMessage::State { reason, .. }
+                    if version == PREVIOUS_VERSION && !matches!(reason, Reason::Memory | Reason::Head) => {}
                 message => protocol::send(&mut write, &message).await?,
             },
         }

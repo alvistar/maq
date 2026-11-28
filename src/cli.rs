@@ -15,6 +15,9 @@ pub(crate) enum Action {
         json: bool,
     },
     Daemon,
+    Service {
+        install: bool,
+    },
 }
 
 pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Action, &'static str> {
@@ -47,11 +50,20 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Act
             _ => Err("usage: maq status [--json]"),
         },
         Some("daemon") if args.next().is_none() => Ok(Action::Daemon),
-        _ => Err("usage: maq <run|status|daemon>"),
+        Some("service") => match (args.next(), args.next()) {
+            (Some(operation), None) if operation == "install" => {
+                Ok(Action::Service { install: true })
+            }
+            (Some(operation), None) if operation == "uninstall" => {
+                Ok(Action::Service { install: false })
+            }
+            _ => Err("usage: maq service install | uninstall"),
+        },
+        _ => Err("usage: maq <run|status|service|daemon>"),
     }
 }
 
-fn parse_memory(arg: &OsStr) -> Option<u64> {
+pub(crate) fn parse_memory(arg: &OsStr) -> Option<u64> {
     let (unit, digits) = arg.as_encoded_bytes().split_last()?;
     let multiplier = match unit {
         b'G' => GIB,
@@ -86,7 +98,16 @@ pub(crate) fn socket_path() -> io::Result<PathBuf> {
     if let Some(path) = env::var_os("MAQ_SOCKET") {
         return Ok(PathBuf::from(path));
     }
+    Ok(application_support()?.join("maq.sock"))
+}
+
+pub(crate) fn home() -> io::Result<PathBuf> {
     env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support/maq/maq.sock"))
-        .ok_or_else(|| io::Error::other("HOME is required to locate the daemon socket"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("HOME is required"))
+}
+
+pub(crate) fn application_support() -> io::Result<PathBuf> {
+    Ok(home()?.join("Library/Application Support/maq"))
 }

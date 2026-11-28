@@ -18,8 +18,8 @@ use crate::cli::{diagnostic, memory};
 use crate::config::Config;
 use crate::ffi;
 use crate::protocol::{
-    self, ClientMessage, DaemonMessage, Frame, GroupAction, HEARTBEAT, JobStatus, Reason, Request,
-    State, VERSION,
+    self, ClientMessage, DaemonMessage, Frame, GroupAction, HEARTBEAT, JobStatus, Reason,
+    Redeclaration, Request, State, VERSION,
 };
 
 const SETUP_ERROR: i32 = 125;
@@ -66,8 +66,11 @@ impl Session {
         session.send(&ClientMessage::Hello { v: VERSION }).await?;
         match session.receive().await? {
             DaemonMessage::Welcome { v: VERSION } => Ok(session),
-            DaemonMessage::Refused { message } => Err(io::Error::other(message)),
-            _ => Err(io::Error::other(
+            DaemonMessage::Refused { message } => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
                 "protocol version refused, run maq service install",
             )),
         }
@@ -78,33 +81,43 @@ impl Session {
     }
 
     async fn receive(&mut self) -> io::Result<DaemonMessage> {
-        self.frame
-            .read(&mut self.reader)
-            .await?
-            .ok_or_else(|| io::Error::other("daemon disconnected, run maq service install"))
+        self.frame.read(&mut self.reader).await?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "daemon disconnected, run maq service install",
+            )
+        })
     }
 }
 
-async fn connect(path: &Path) -> io::Result<UnixStream> {
-    let deadline = Instant::now() + DAEMON_RETRY;
-    loop {
-        match UnixStream::connect(path).await {
-            Ok(socket) => return Ok(socket),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) => {}
-            Err(error) => return Err(error),
+fn disconnected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+async fn connect(path: &Path, deadline: Instant) -> io::Result<Session> {
+    let result = time::timeout_at(deadline, async {
+        loop {
+            match async { Session::hello(UnixStream::connect(path).await?).await }.await {
+                Err(error) if disconnected(&error) => time::sleep(Duration::from_millis(100)).await,
+                result => return result,
+            }
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(io::Error::other(
-                "daemon not running, run maq service install",
-            ));
-        }
-        time::sleep_until(deadline.min(now + Duration::from_millis(100))).await;
-    }
+    })
+    .await;
+    result.unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "daemon not running, run maq service install",
+        ))
+    })
 }
 
 fn command(argv: &[OsString]) -> Command {
@@ -143,40 +156,75 @@ pub(crate) fn direct(argv: &[OsString]) -> i32 {
 
 pub(crate) async fn run(path: &Path, mem: Option<u64>, argv: &[OsString]) -> io::Result<i32> {
     let mut signals = Signals::new()?;
-    let mut session = tokio::select! {
-        biased;
-        sig = signals.recv() => return Ok(128 + sig),
-        connected = async { Session::hello(connect(path).await?).await } => connected?,
-    };
-    let now = SystemTime::now();
-    let request = ClientMessage::Request(Request {
+    let request = Request {
         mem,
-        enqueued_at: protocol::timestamp(now),
-        cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
-        argv: argv
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect(),
+        enqueued_at: protocol::timestamp(SystemTime::now()),
+        cwd: std::env::current_dir()?.as_os_str().into(),
+        argv: argv.iter().map(|arg| arg.as_os_str().into()).collect(),
         attempt: 1,
         at_head: false,
-    });
-    tokio::select! {
-        biased;
-        // The connection closes on return, discarding any incomplete request frame.
-        sig = signals.recv() => return Ok(128 + sig),
-        sent = session.send(&request) => sent?,
-    }
-
-    let (id, nice, memory_request) =
-        match wait_for_grant(&mut session, &mut signals, mem, diagnostic).await? {
-            WaitResult::Grant {
-                id,
-                nice,
-                memory_request,
-            } => (id, nice, memory_request),
-            WaitResult::Cancelled(sig) => return Ok(128 + sig),
+    };
+    let mut memory_request = mem;
+    let mut redeclare = false;
+    let mut deadline = Instant::now() + DAEMON_RETRY;
+    let (mut session, id, nice) = loop {
+        let declaration = Request {
+            mem: memory_request,
+            ..request.clone()
         };
-    let (code, command_peak) = run_granted(&mut session, &mut signals, argv, id, nice).await?;
+        let message = if redeclare {
+            ClientMessage::Redeclare(Redeclaration {
+                request: declaration,
+                pgid: None,
+                started_at: None,
+                exiting: false,
+            })
+        } else {
+            ClientMessage::Request(declaration)
+        };
+        let session = tokio::select! {
+            biased;
+            sig = signals.recv() => return Ok(128 + sig),
+            connected = async {
+                let mut session = connect(path, deadline).await?;
+                time::timeout_at(deadline, session.send(&message)).await??;
+                Ok::<_, io::Error>(session)
+            } => connected,
+        };
+        let mut session = match session {
+            Err(error) if disconnected(&error) => {
+                redeclare = true;
+                continue;
+            }
+            result => result?,
+        };
+        let mut accepted = false;
+        match wait_for_grant(
+            &mut session,
+            &mut signals,
+            &mut memory_request,
+            &mut accepted,
+            diagnostic,
+        )
+        .await
+        {
+            Ok(WaitResult::Grant { id, nice }) => break (session, id, nice),
+            Ok(WaitResult::Cancelled(sig)) => return Ok(128 + sig),
+            Err(error) if disconnected(&error) => {
+                if !redeclare || accepted {
+                    deadline = Instant::now() + DAEMON_RETRY;
+                }
+                redeclare = true;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let request = Request {
+        mem: memory_request,
+        ..request
+    };
+    let (code, command_peak) =
+        run_granted(&mut session, &mut signals, argv, id, nice, path, &request).await?;
     let peak = report_done(&mut session, code, command_peak).await;
     if let Some(request) = memory_request.filter(|&request| peak > request) {
         diagnostic(format_args!(
@@ -215,18 +263,15 @@ async fn report_done(session: &mut Session, exit: i32, command_peak: u64) -> u64
 }
 
 enum WaitResult {
-    Grant {
-        id: u64,
-        nice: u8,
-        memory_request: Option<u64>,
-    },
+    Grant { id: u64, nice: u8 },
     Cancelled(i32),
 }
 
 async fn wait_for_grant(
     session: &mut Session,
     signals: &mut Signals,
-    requested: Option<u64>,
+    memory_request: &mut Option<u64>,
+    accepted: &mut bool,
     mut report: impl FnMut(String),
 ) -> io::Result<WaitResult> {
     let started = Instant::now();
@@ -234,7 +279,6 @@ async fn wait_for_grant(
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut position = None;
     let mut previous = None;
-    let mut memory_request = requested;
     loop {
         tokio::select! {
             biased;
@@ -244,8 +288,9 @@ async fn wait_for_grant(
             }
             message = session.receive() => match message? {
                 DaemonMessage::Accepted { mem } => {
-                    if requested.is_none() { report(format!("no --mem specified, requesting {}", memory(mem))); }
-                    memory_request = Some(mem);
+                    if memory_request.is_none() { report(format!("no --mem specified, requesting {}", memory(mem))); }
+                    *memory_request = Some(mem);
+                    *accepted = true;
                 }
                 DaemonMessage::State { state: State::Waiting, reason, position: current, need, free } => {
                     position = Some(current);
@@ -256,6 +301,8 @@ async fn wait_for_grant(
                         Reason::Pressure => "waiting for the pressure gate".into(),
                         Reason::Measurement => "waiting for job measurements".into(),
                         Reason::Brake => "waiting for the brake".into(),
+                        Reason::Restart => "waiting for daemon restart recovery".into(),
+                        Reason::Unknown => "waiting".into(),
                     };
                     if previous.as_ref() != Some(&label) {
                         previous = Some(label.clone());
@@ -264,9 +311,9 @@ async fn wait_for_grant(
                 }
                 DaemonMessage::Grant { id, nice } => {
                     report("granted".into());
-                    return Ok(WaitResult::Grant { id, nice, memory_request });
+                    return Ok(WaitResult::Grant { id, nice });
                 }
-                DaemonMessage::Refused { message } => return Err(io::Error::other(message)),
+                DaemonMessage::Refused { message } => return Err(io::Error::new(io::ErrorKind::PermissionDenied, message)),
                 _ => return Err(io::Error::other("unexpected reply while waiting for grant")),
             },
             _ = heartbeat.tick() => {
@@ -438,6 +485,8 @@ async fn run_granted(
     argv: &[OsString],
     id: u64,
     nice: u8,
+    path: &Path,
+    request: &Request,
 ) -> io::Result<(i32, u64)> {
     // Subscribe before spawn so even a command that exits immediately wakes the waiter.
     let child_exit = signal(SignalKind::child())?;
@@ -458,26 +507,36 @@ async fn run_granted(
         .id()
         .and_then(|pid| i32::try_from(pid).ok())
         .ok_or_else(|| io::Error::other("spawned command has no process group"))?;
-    Ok(wait_for_child(session, signals, child, child_exit, pgid).await)
-}
-
-async fn wait_for_child(
-    session: &mut Session,
-    signals: &mut Signals,
-    mut child: tokio::process::Child,
-    mut child_exit: Signal,
-    pgid: i32,
-) -> (i32, u64) {
-    let (mut notices, flushed) = brake_notices();
-    let mut peak = 0;
-    let mut job = RunningJob {
+    let job = RunningJob {
         pgid,
         frozen: false,
         exit: Exit::Running,
         last_control: 0,
         prepared: None,
     };
+    Ok(wait_for_child(session, signals, child, child_exit, job, path, request).await)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one select owns child, session and signal lifecycle"
+)]
+async fn wait_for_child(
+    session: &mut Session,
+    signals: &mut Signals,
+    mut child: tokio::process::Child,
+    mut child_exit: Signal,
+    mut job: RunningJob,
+    path: &Path,
+    request: &Request,
+) -> (i32, u64) {
+    let (mut notices, flushed) = brake_notices();
+    let started_at = protocol::timestamp(SystemTime::now());
+    let pgid = job.pgid;
+    let mut peak = 0;
     let mut connected = true;
+    let mut retry = None;
+    let mut recovered = true;
     let mut observe_exit = true;
     let result = loop {
         if observe_exit {
@@ -517,7 +576,44 @@ async fn wait_for_child(
                     job.forward_exit(sig);
                 }
             }
+            replacement = async { connect(path, retry.expect("recovery deadline")).await },
+                if !connected && retry.is_some() => {
+                match replacement {
+                    Ok(mut replacement) => {
+                        let message = ClientMessage::Redeclare(Redeclaration {
+                            request: request.clone(),
+                            pgid: Some(pgid),
+                            started_at: Some(started_at),
+                            exiting: !matches!(job.exit, Exit::Running),
+                        });
+                        connected = send_running(&mut replacement, &message).await;
+                        if connected {
+                            job.last_control = 0;
+                            job.prepared = None;
+                            *session = replacement;
+                            recovered = false;
+                        } else {
+                            // A peer that accepts and immediately closes must not hot-loop.
+                            time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                    Err(error) => {
+                        notices.report(error.to_string());
+                        retry = None;
+                    }
+                }
+            }
             message = session.receive(), if connected => match message {
+                Ok(DaemonMessage::Accepted { .. }) => {
+                    recovered = true;
+                    retry = None;
+                }
+                Ok(DaemonMessage::Refused { message }) => {
+                    notices.report(message);
+                    connected = false;
+                    retry = None;
+                    recovered = false;
+                }
                 Ok(DaemonMessage::PrepareGroup { serial }) => {
                     if job.prepare(serial) {
                         connected = send_running(session, &ClientMessage::GroupReady { serial }).await;
@@ -549,6 +645,9 @@ async fn wait_for_child(
             }
         }
         if was_connected && !connected {
+            if recovered {
+                retry = Some(Instant::now() + DAEMON_RETRY);
+            }
             let _ = session.writer.shutdown().await;
             if job.release_on_disconnect() {
                 notices.report("resumed");
@@ -606,6 +705,7 @@ fn print_job(output: &mut impl Write, job: &JobStatus) -> io::Result<()> {
         State::Running => "running",
         State::Frozen => "frozen",
         State::Orphan => "orphan",
+        State::Lingering => "lingering",
     };
     let footprint = job.footprint.map_or_else(|| "-".into(), memory);
     writeln!(
@@ -628,9 +728,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn missing_socket_retries_for_thirty_seconds() {
         let started = Instant::now();
-        let error = connect(Path::new("/nonexistent/maq-test-retry.sock"))
-            .await
-            .expect_err("no socket");
+        let error = connect(
+            Path::new("/nonexistent/maq-test-retry.sock"),
+            started + DAEMON_RETRY,
+        )
+        .await
+        .err()
+        .expect("no socket");
         assert_eq!(started.elapsed(), Duration::from_secs(30));
         assert_eq!(
             error.to_string(),
@@ -649,9 +753,17 @@ mod tests {
         };
         let mut signals = Signals::new().expect("signal watchers");
         let (reports, mut emitted) = tokio::sync::mpsc::unbounded_channel();
-        let wait = wait_for_grant(&mut session, &mut signals, Some(1), move |message| {
-            reports.send(message).expect("report reader");
-        });
+        let mut requested = Some(1);
+        let mut accepted = false;
+        let wait = wait_for_grant(
+            &mut session,
+            &mut signals,
+            &mut requested,
+            &mut accepted,
+            move |message| {
+                reports.send(message).expect("report reader");
+            },
+        );
         let daemon = async {
             protocol::send(
                 &mut peer,
@@ -699,13 +811,6 @@ mod tests {
         })
         .await
         .expect("two heartbeats and a grant");
-        assert!(matches!(
-            result,
-            Ok(WaitResult::Grant {
-                id: 1,
-                nice: 0,
-                memory_request: Some(1)
-            })
-        ));
+        assert!(matches!(result, Ok(WaitResult::Grant { id: 1, nice: 0 })));
     }
 }

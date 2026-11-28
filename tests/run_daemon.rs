@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
@@ -504,7 +505,7 @@ fn grant_brake_test(listener: &std::os::unix::net::UnixListener) -> BufReader<Un
         .expect("wire timeout");
     let mut wire = BufReader::new(wire);
     assert_eq!(read_brake_frame(&mut wire)["type"], "hello");
-    send_brake_frame(&mut wire, &serde_json::json!({"type":"welcome","v":1}));
+    send_brake_frame(&mut wire, &serde_json::json!({"type":"welcome","v":2}));
     assert_eq!(read_brake_frame(&mut wire)["type"], "request");
     send_brake_frame(
         &mut wire,
@@ -796,7 +797,7 @@ fn status_lists_a_queue_larger_than_one_protocol_frame() {
             .expect("wire timeout");
         client
             .get_mut()
-            .write_all(b"{\"type\":\"hello\",\"v\":1}\n")
+            .write_all(b"{\"type\":\"hello\",\"v\":2}\n")
             .expect("client hello");
         let mut line = String::new();
         client.read_line(&mut line).expect("welcome");
@@ -839,7 +840,7 @@ fn status_keeps_a_granted_but_unstarted_job_waiting_and_reserved() {
     wire.get_mut()
         .write_all(
             concat!(
-                "{\"type\":\"hello\",\"v\":1}\n",
+                "{\"type\":\"hello\",\"v\":2}\n",
                 "{\"type\":\"request\",\"mem\":1,\"enqueued_at\":0,\"cwd\":\"/\",",
                 "\"argv\":[\"/usr/bin/true\"],\"attempt\":1,\"at_head\":false}\n",
             )
@@ -899,7 +900,7 @@ fn an_open_session_survives_an_exhausted_daemon_descriptor_table() {
             .set_read_timeout(Some(Duration::from_millis(250)))
             .expect("wire read timeout");
         wire.get_mut()
-            .write_all(b"{\"type\":\"hello\",\"v\":1}\n")
+            .write_all(b"{\"type\":\"hello\",\"v\":2}\n")
             .expect("client hello");
         wire
     };
@@ -954,7 +955,7 @@ fn cancels_while_the_daemon_is_still_receiving_the_request() {
     let mut hello = String::new();
     wire.read_line(&mut hello).expect("client hello");
     wire.get_mut()
-        .write_all(b"{\"type\":\"welcome\",\"v\":1}\n")
+        .write_all(b"{\"type\":\"welcome\",\"v\":2}\n")
         .expect("welcome");
     let mut first_byte = [0];
     wire.read_exact(&mut first_byte).expect("start of request");
@@ -991,10 +992,10 @@ fn wire_reports_started_and_done_after_grant_and_cancel_while_waiting() {
         let mut wire = BufReader::new(wire);
         assert_eq!(
             read_frame(&mut wire),
-            serde_json::json!({"type":"hello","v":1})
+            serde_json::json!({"type":"hello","v":2})
         );
         wire.get_mut()
-            .write_all(b"{\"type\":\"welcome\",\"v\":1}\n")
+            .write_all(b"{\"type\":\"welcome\",\"v\":2}\n")
             .expect("welcome");
         let request = read_frame(&mut wire);
         assert_eq!(request["type"], "request");
@@ -1047,7 +1048,15 @@ impl Daemon {
         Self::start_with(Command::new(MAQ).arg("daemon"))
     }
 
+    fn start_configured(config: &str) -> Self {
+        Self::start_with_config(Command::new(MAQ).arg("daemon"), config)
+    }
+
     fn start_with(command: &mut Command) -> Self {
+        Self::start_with_config(command, "restart_wait = \"0s\"")
+    }
+
+    fn start_with_config(command: &mut Command, config: &str) -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("test setup or command failed")
@@ -1060,7 +1069,11 @@ impl Daemon {
         ));
         fs::create_dir(&dir).expect("test setup or command failed");
         let socket = dir.join("maq.sock");
+        let config_dir = dir.join("Library/Application Support/maq");
+        fs::create_dir_all(&config_dir).expect("config directory");
+        fs::write(config_dir.join("config.toml"), config).expect("write daemon config");
         let child = command
+            .env("HOME", &dir)
             .env("MAQ_SOCKET", &socket)
             .stdout(Stdio::null())
             .spawn()
@@ -1072,6 +1085,14 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(10));
         }
         daemon
+    }
+
+    fn spawn(&self) -> Child {
+        self.maq()
+            .env("HOME", &self.dir)
+            .arg("daemon")
+            .spawn()
+            .expect("spawn daemon")
     }
 
     fn maq(&self) -> Command {
@@ -1089,6 +1110,12 @@ impl Drop for Daemon {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.socket);
+        let _ = fs::remove_file(self.socket.with_extension("sock.lock"));
+        let config_dir = self.dir.join("Library/Application Support/maq");
+        let _ = fs::remove_file(config_dir.join("config.toml"));
+        let _ = fs::remove_dir(config_dir);
+        let _ = fs::remove_dir(self.dir.join("Library/Application Support"));
+        let _ = fs::remove_dir(self.dir.join("Library"));
         let _ = fs::remove_dir(&self.dir);
     }
 }
@@ -1127,4 +1154,357 @@ fn starts_a_command_through_a_private_socket_and_reports_its_exit() {
         let stderr = String::from_utf8(output.stderr).expect("test setup or command failed");
         assert!(!stderr.is_empty() && stderr.lines().all(|line| line.starts_with("maq:")));
     }
+}
+
+#[test]
+fn invalid_config_fails_before_binding_the_socket() {
+    let daemon = Daemon::start();
+    let config_dir = daemon.dir.join("Library/Application Support/maq");
+    fs::create_dir_all(&config_dir).expect("config directory");
+    let config = config_dir.join("config.toml");
+    for invalid in [
+        "unknown_key = 1",
+        "tick = \"0s\"",
+        "budget = \"101%\"",
+        "nice = 20",
+        "gate_close_ratio = nan",
+    ] {
+        fs::write(&config, invalid).expect("write invalid config");
+        let output = daemon
+            .maq()
+            .env("HOME", &daemon.dir)
+            .env("MAQ_SOCKET", &daemon.socket)
+            .arg("daemon")
+            .output()
+            .expect("invalid config should exit");
+        assert_eq!(output.status.code(), Some(125), "{invalid}");
+        let stderr = String::from_utf8(output.stderr).expect("diagnostic UTF-8");
+        assert!(stderr.contains("config.toml"), "{invalid}: {stderr}");
+        assert!(
+            stderr.lines().all(|line| line.starts_with("maq: ")),
+            "{stderr}"
+        );
+    }
+    fs::remove_file(config).expect("remove config");
+    for directory in [
+        config_dir,
+        daemon.dir.join("Library/Application Support"),
+        daemon.dir.join("Library"),
+    ] {
+        fs::remove_dir(directory).expect("remove config directory");
+    }
+}
+
+#[test]
+fn service_install_is_idempotent_with_a_live_job_and_uninstall_removes_the_plist() {
+    let daemon = Daemon::start();
+    let mut job = hold_budget(&daemon);
+    let service = |operation| {
+        let output = daemon
+            .maq()
+            .env("HOME", &daemon.dir)
+            .env("MAQ_SERVICE_DRY_RUN", "1")
+            .args(["service", operation])
+            .output()
+            .expect("maq service");
+        assert!(output.status.success(), "{:?}", output.stderr);
+    };
+    let agents = daemon.dir.join("Library/LaunchAgents");
+    let plist = agents.join("maq.plist");
+    service("install");
+    let first = fs::read_to_string(&plist).expect("LaunchAgent plist");
+    for entry in [
+        "<string>maq</string>",
+        "<key>RunAtLoad</key>",
+        "<key>KeepAlive</key>",
+        "<string>/opt/homebrew/bin/maq</string>",
+        "<string>daemon</string>",
+    ] {
+        assert!(first.contains(entry), "{entry} absent: {first}");
+    }
+    service("install");
+    assert_eq!(first, fs::read_to_string(&plist).expect("same plist"));
+    service("uninstall");
+    service("uninstall");
+    assert!(!plist.exists());
+    job.release();
+    assert!(job.finish().status.success());
+    fs::remove_dir(agents).expect("remove test LaunchAgents");
+}
+
+fn status_jobs(daemon: &Daemon) -> Value {
+    let output = daemon
+        .maq()
+        .args(["status", "--json"])
+        .output()
+        .expect("status");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    serde_json::from_slice(&output.stdout).expect("status JSON")
+}
+
+fn eventually(mut predicate: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !predicate() {
+        assert!(Instant::now() < deadline, "condition did not hold");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn restarts_after_sigkill_and_restores_reservation_and_order() {
+    let mut daemon = Daemon::start_configured("budget = \"2G\"\nrestart_wait = \"2s\"");
+    let hold = |name| {
+        Job::start(daemon.maq().args([
+            "run",
+            "--mem",
+            "2G",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '%s started\\n' \"$1\" >&2; read -r release",
+            "hold",
+            name,
+        ]))
+    };
+    let mut runner = hold("runner");
+    while runner.line() != "runner started" {}
+    let mut first = hold("first");
+    assert!(first.line().starts_with("maq: waiting"));
+    let mut second = hold("second");
+    assert!(second.line().starts_with("maq: waiting"));
+
+    daemon.child.kill().expect("kill daemon without cleanup");
+    daemon.child.wait().expect("reap old daemon");
+    let restarted_at = Instant::now();
+    daemon.child = daemon.spawn();
+    eventually(|| UnixStream::connect(&daemon.socket).is_ok());
+    let fresh =
+        Job::start(
+            daemon
+                .maq()
+                .args(["run", "--mem", "2G", "--", "/bin/echo", "fresh started"]),
+        );
+    eventually(|| {
+        status_jobs(&daemon)
+            .as_array()
+            .is_some_and(|jobs| jobs.len() == 4)
+    });
+    let jobs = status_jobs(&daemon);
+    assert_eq!(jobs[0]["state"], "running");
+    assert_eq!(jobs[0]["reservation"], 2 * 1024 * 1024 * 1024u64);
+    assert_eq!(jobs[1]["command"][4], "first");
+    assert_eq!(jobs[2]["command"][4], "second");
+    assert_eq!(jobs[3]["command"][1], "fresh started");
+    runner.release();
+    assert!(runner.finish().status.success());
+    assert!(
+        first
+            .stderr
+            .recv_timeout(Duration::from_millis(200))
+            .ok()
+            .is_none_or(|line| line.starts_with("maq: waiting"))
+    );
+    while first.line() != "first started" {}
+    assert!(restarted_at.elapsed() >= Duration::from_secs(2));
+    first.release();
+    assert!(first.finish().status.success());
+    while second.line() != "second started" {}
+    second.release();
+    assert!(second.finish().status.success());
+    assert_eq!(fresh.finish().stdout, b"fresh started\n");
+}
+
+#[test]
+fn two_daemons_race_for_a_stale_socket_without_displacing_the_winner() {
+    let mut daemon = Daemon::start();
+    daemon.child.kill().expect("kill initial daemon");
+    daemon.child.wait().expect("reap initial daemon");
+    let mut first = daemon.spawn();
+    let mut second = daemon.spawn();
+    eventually(|| UnixStream::connect(&daemon.socket).is_ok());
+    eventually(|| {
+        first.try_wait().expect("poll contender").is_some()
+            || second.try_wait().expect("poll contender").is_some()
+    });
+    let first_status = first.try_wait().expect("poll first");
+    let second_status = second.try_wait().expect("poll second");
+    let (mut winner, loser) = match (first_status, second_status) {
+        (None, Some(status)) => (first, status),
+        (Some(status), None) => (second, status),
+        outcomes => panic!("expected one listener, got {outcomes:?}"),
+    };
+    assert_eq!(loser.code(), Some(125));
+    assert_eq!(status_jobs(&daemon), serde_json::json!([]));
+    winner.kill().expect("stop winning daemon");
+    winner.wait().expect("reap winning daemon");
+}
+
+#[test]
+fn orphan_and_lingering_groups_keep_reservations_until_their_processes_exit() {
+    let daemon = Daemon::start();
+    for owner_killed in [true, false] {
+        let mut job = if owner_killed {
+            hold_budget(&daemon)
+        } else {
+            Job::start(daemon.maq().args([
+                "run",
+                "--mem",
+                &budget_request(),
+                "--",
+                "/usr/bin/perl",
+                "-e",
+                "defined(my $pid = fork()) or die; if ($pid) { exit 42 } \
+                 close STDOUT; close STDERR; scalar <STDIN>;",
+            ]))
+        };
+        let mut input = job
+            .child
+            .as_mut()
+            .expect("client")
+            .stdin
+            .take()
+            .expect("input");
+        if owner_killed {
+            job.signal("-KILL");
+        }
+        let expected = if owner_killed { "orphan" } else { "lingering" };
+        eventually(|| status_jobs(&daemon)[0]["state"] == expected);
+        assert!(
+            status_jobs(&daemon)[0]["reservation"]
+                .as_u64()
+                .is_some_and(|value| value > 0)
+        );
+        let mut child = job.child.take().expect("client");
+        eventually(|| child.try_wait().expect("wrapper exit").is_some());
+        assert_eq!(
+            child.wait().expect("wrapper status").code(),
+            if owner_killed { None } else { Some(42) }
+        );
+        input.write_all(b"release\n").expect("release group");
+        eventually(|| status_jobs(&daemon) == serde_json::json!([]));
+    }
+}
+
+#[test]
+fn previous_protocol_connects_and_older_client_exits_125() {
+    let daemon = Daemon::start();
+    for (version, response) in [
+        (2, "welcome"),
+        (1, "welcome"),
+        (0, "refused"),
+        (3, "refused"),
+    ] {
+        let mut wire = BufReader::new(UnixStream::connect(&daemon.socket).expect("connect"));
+        wire.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        send_brake_frame(&mut wire, &serde_json::json!({"type":"hello","v":version}));
+        let reply = read_brake_frame(&mut wire);
+        assert_eq!(reply["type"], response);
+        if response == "welcome" {
+            assert_eq!(reply["v"], version);
+        } else {
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .expect("refusal")
+                    .contains("run maq service install")
+            );
+        }
+    }
+    let socket = daemon.dir.join("older.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("old client socket");
+    let proxy = std::thread::spawn({
+        let path = daemon.socket.clone();
+        move || {
+            let (client, _) = listener.accept().expect("client");
+            let mut client = BufReader::new(client);
+            assert_eq!(read_brake_frame(&mut client)["type"], "hello");
+            let mut upstream = BufReader::new(UnixStream::connect(path).expect("daemon"));
+            send_brake_frame(&mut upstream, &serde_json::json!({"type":"hello","v":0}));
+            send_brake_frame(&mut client, &read_brake_frame(&mut upstream));
+        }
+    });
+    let output = daemon
+        .maq()
+        .env("MAQ_SOCKET", &socket)
+        .args(["run", "--mem", "1G", "--", "/bin/echo", "must not run"])
+        .output()
+        .expect("old client against real daemon");
+    proxy.join().expect("old client proxy");
+    fs::remove_file(socket).expect("remove socket");
+    assert_eq!(output.status.code(), Some(125));
+    assert_eq!(output.stdout, [0u8; 0]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run maq service install"));
+}
+
+#[test]
+fn argv_and_cwd_keep_their_bytes_in_json_and_escaped_text() {
+    let daemon = Daemon::start();
+    let holder = hold_budget(&daemon);
+    let cwd = daemon.dir.join("cwd 雪");
+    fs::create_dir(&cwd).expect("byte cwd");
+    let bytes: Vec<_> = (1..=255).collect();
+    let mut waiting = Job::start(
+        daemon
+            .maq()
+            .current_dir(&cwd)
+            .args(["run", "--mem", "1G", "--", "/bin/echo"])
+            .arg(std::ffi::OsString::from_vec(bytes.clone()))
+            .arg("valid 雪\t\\xFF"),
+    );
+    assert!(waiting.line().starts_with("maq: waiting"));
+    let jobs = status_jobs(&daemon);
+    let job = &jobs[1];
+    let mut expected_hex = String::new();
+    for byte in bytes {
+        write!(expected_hex, "{byte:02x}").expect("write hex");
+    }
+    assert_eq!(job["command"][1]["hex"], expected_hex);
+    assert_eq!(job["command"][2], "valid 雪\t\\xFF");
+    assert!(job["cwd"].as_str().unwrap_or_default().ends_with("/cwd 雪"));
+    let text = daemon.maq().arg("status").output().expect("text status");
+    let text = String::from_utf8(text.stdout).expect("UTF-8 status");
+    assert!(text.contains(r"\xff"), "{text}");
+    assert_eq!(text.lines().count(), 3, "{text}");
+    waiting.release();
+    waiting.signal("-TERM");
+    assert_eq!(waiting.finish().status.code(), Some(143));
+    drop(holder);
+    fs::remove_dir(cwd).expect("remove byte cwd");
+}
+
+#[test]
+fn client_keeps_waiting_when_it_receives_an_unknown_reason() {
+    let daemon = Daemon::start();
+    let path = daemon.dir.join("wait.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("fake daemon");
+    let job = Job::start(daemon.maq().env("MAQ_SOCKET", &path).args([
+        "run",
+        "--mem",
+        "1G",
+        "--",
+        "/usr/bin/true",
+    ]));
+    let (wire, _) = listener.accept().expect("client");
+    wire.set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    let mut wire = BufReader::new(wire);
+    let hello = read_brake_frame(&mut wire);
+    send_brake_frame(
+        &mut wire,
+        &serde_json::json!({"type":"welcome","v":hello["v"]}),
+    );
+    assert_eq!(read_brake_frame(&mut wire)["type"], "request");
+    send_brake_frame(
+        &mut wire,
+        &serde_json::json!({
+            "type":"state","state":"waiting","reason":"future_reason","position":1,"need":1,"free":0
+        }),
+    );
+    assert_eq!(job.line(), "maq: waiting");
+    job.signal("-TERM");
+    assert_eq!(read_brake_frame(&mut wire)["type"], "cancel");
+    assert_eq!(job.finish().status.code(), Some(143));
+    fs::remove_file(path).expect("remove fake socket");
 }

@@ -6,7 +6,8 @@ use tokio::sync::mpsc;
 use crate::config::Config;
 use crate::measurement::{JobUsage, Pressure, PressureLevel};
 use crate::protocol::{
-    DaemonMessage, GroupAction, HEARTBEAT, JobStatus, Reason, Request, State, timestamp,
+    DaemonMessage, GroupAction, HEARTBEAT, JobStatus, Reason, Redeclaration, Request, State,
+    timestamp,
 };
 
 pub(crate) type JobId = u64;
@@ -18,6 +19,7 @@ enum Phase {
     Granted,
     Running(i32),
     Orphan(i32),
+    Lingering(i32),
 }
 
 #[derive(Clone, Copy)]
@@ -134,7 +136,7 @@ struct Job {
     reply: Replies,
     waiting: Option<Wait>,
     granted_at: Option<u64>,
-    started_order: Option<u64>,
+    started_order: Option<(bool, u64)>,
     owns_group: bool,
     exiting: bool,
     frozen: Option<Frozen>,
@@ -175,6 +177,7 @@ pub(crate) struct Queue {
     last_admission: u64,
     pressure_gate: PressureGate,
     started_count: u64,
+    recovery_started: Option<SystemTime>,
     brake: Brake,
 }
 
@@ -187,8 +190,13 @@ impl Queue {
             last_admission: 0,
             pressure_gate: PressureGate::Unmeasured,
             started_count: 0,
+            recovery_started: None,
             brake: Brake::default(),
         }
+    }
+
+    pub(crate) fn start_recovery(&mut self, now: SystemTime) {
+        self.recovery_started = Some(now);
     }
 
     pub(crate) fn request(
@@ -237,25 +245,97 @@ impl Queue {
             && job.phase == Phase::Granted
         {
             self.started_count = order;
-            job.started_order = Some(order);
+            job.started_order = Some((true, order));
             job.owns_group = control;
             job.phase = Phase::Running(pgid);
         }
     }
 
-    pub(crate) fn done(&mut self, id: JobId, reported_peak: u64, now: SystemTime) -> u64 {
-        if self
-            .jobs
-            .get(&id)
-            .is_some_and(|job| matches!(job.phase, Phase::Running(_)))
-        {
-            self.abandon_control(id, now, false);
-            return self
-                .jobs
-                .remove(&id)
-                .map_or(reported_peak, |job| job.peak.max(reported_peak));
+    pub(crate) fn redeclare(
+        &mut self,
+        id: JobId,
+        declaration: Redeclaration,
+        reply: Replies,
+        now: SystemTime,
+    ) {
+        let Redeclaration {
+            request,
+            pgid,
+            started_at,
+            exiting,
+        } = declaration;
+        let Some(pgid) = pgid else {
+            self.request(id, request, reply, now);
+            return;
+        };
+        if pgid <= 1 || self.jobs.contains_key(&id) {
+            let _ = reply.try_send(DaemonMessage::Refused {
+                message: "invalid running redeclaration".into(),
+            });
+            return;
         }
-        reported_peak
+        let request_time = request.enqueued_at;
+        self.request(id, request, reply, now);
+        if !self.jobs.contains_key(&id) {
+            return;
+        }
+        let previous = self.jobs.iter().find_map(|(&other, job)| {
+            (matches!(job.phase, Phase::Running(group) | Phase::Orphan(group) if group == pgid)
+                && job.request.enqueued_at == request_time)
+                .then_some(other)
+        });
+        let previous = previous.and_then(|other| {
+            self.abandon_control(other, now, true);
+            self.jobs.remove(&other)
+        });
+        if let Some(job) = self.jobs.get_mut(&id) {
+            let started_at = started_at.unwrap_or(request_time).min(timestamp(now));
+            job.phase = Phase::Running(pgid);
+            job.started_order = Some((false, started_at));
+            job.granted_at = Some(started_at);
+            job.owns_group = true;
+            job.exiting = exiting;
+            // A replacement daemon must measure the restored group before a new grant.
+            job.measurement_failed = true;
+            if let Some(previous) = previous {
+                job.started_order = previous.started_order;
+                job.granted_at = previous.granted_at;
+                job.usage = previous.usage;
+                job.peak = previous.peak;
+                job.resumed_at = previous.resumed_at;
+                job.calm = previous.calm;
+            }
+        }
+    }
+
+    pub(crate) fn done(
+        &mut self,
+        id: JobId,
+        reported_peak: u64,
+        now: SystemTime,
+        group_exists: impl FnOnce(i32) -> bool,
+    ) -> u64 {
+        match self.jobs.get(&id).map(|job| job.phase) {
+            Some(Phase::Running(pgid)) => {
+                self.abandon_control(id, now, false);
+                if group_exists(pgid)
+                    && let Some(job) = self.jobs.get_mut(&id)
+                {
+                    job.phase = Phase::Lingering(pgid);
+                    job.owns_group = false;
+                    job.exiting = false;
+                    return job.peak.max(reported_peak);
+                }
+                self.jobs
+                    .remove(&id)
+                    .map_or(reported_peak, |job| job.peak.max(reported_peak))
+            }
+            Some(Phase::Granted) => {
+                self.jobs.remove(&id);
+                reported_peak
+            }
+            _ => reported_peak,
+        }
     }
 
     pub(crate) fn disconnected(&mut self, id: JobId, now: SystemTime) {
@@ -265,11 +345,12 @@ impl Queue {
                 Phase::Running(pgid) => {
                     job.phase = Phase::Orphan(pgid);
                     job.owns_group = false;
+                    job.exiting = false;
                 }
                 Phase::Waiting | Phase::Granted => {
                     self.jobs.remove(&id);
                 }
-                Phase::Orphan(_) => {}
+                Phase::Orphan(_) | Phase::Lingering(_) => {}
             }
         }
     }
@@ -554,7 +635,7 @@ impl Queue {
 
     pub(crate) fn reap_orphans(&mut self, exists: impl Fn(i32) -> bool) {
         self.jobs
-            .retain(|_, job| !matches!(job.phase, Phase::Orphan(pgid) if !exists(pgid)));
+            .retain(|_, job| !matches!(job.phase, Phase::Orphan(pgid) | Phase::Lingering(pgid) if !exists(pgid)));
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -604,7 +685,9 @@ impl Queue {
         self.jobs
             .iter()
             .filter_map(|(&id, job)| match job.phase {
-                Phase::Running(pgid) | Phase::Orphan(pgid) => Some((id, pgid)),
+                Phase::Running(pgid) | Phase::Orphan(pgid) | Phase::Lingering(pgid) => {
+                    Some((id, pgid))
+                }
                 Phase::Waiting | Phase::Granted => None,
             })
             .collect()
@@ -630,6 +713,9 @@ impl Queue {
     }
 
     pub(crate) fn admit(&mut self, now: SystemTime) {
+        let recovering = self
+            .recovery_started
+            .is_some_and(|started| !elapsed(now, started, self.config.restart_wait));
         let now = timestamp(now).max(self.last_admission);
         self.last_admission = now;
         let remaining = self
@@ -637,7 +723,9 @@ impl Queue {
             .values()
             .map(Job::reservation)
             .try_fold(self.budget, u64::checked_sub);
-        let blocked = if !matches!(self.pressure_gate, PressureGate::Open) {
+        let blocked = if recovering {
+            Some(Reason::Restart)
+        } else if !matches!(self.pressure_gate, PressureGate::Open) {
             Some(Reason::Pressure)
         } else if self.brake.pending.is_some()
             || self
@@ -738,6 +826,7 @@ impl Queue {
                         Phase::Running(_) if job.frozen.is_some() => State::Frozen,
                         Phase::Running(_) => State::Running,
                         Phase::Orphan(_) => State::Orphan,
+                        Phase::Lingering(_) => State::Lingering,
                     },
                     request: job.memory_request,
                     reservation: job.reservation(),
@@ -779,8 +868,8 @@ mod tests {
             Request {
                 mem: Some(bytes),
                 enqueued_at: timestamp(now),
-                cwd: String::new(),
-                argv: vec![String::from("/usr/bin/true")],
+                cwd: std::ffi::OsStr::new("/").into(),
+                argv: vec![std::ffi::OsStr::new("/usr/bin/true").into()],
                 attempt: 1,
                 at_head: false,
             },
@@ -1062,12 +1151,12 @@ mod tests {
             queue.group_controlled(id, serial, true, now);
         }
         let now = sample(&mut queue, 26, 90);
-        queue.done(1, 0, now);
+        queue.done(1, 0, now, |_| false);
         queue.advance_brake(now);
         let serial = control(&mut queue, 2, &mut newer, GroupAction::Resume, now);
         queue.group_controlled(2, serial, true, now);
         assert!(newest.try_recv().is_err());
-        queue.done(2, 0, now);
+        queue.done(2, 0, now, |_| false);
         queue.advance_brake(now);
         let serial = control(&mut queue, 3, &mut newest, GroupAction::Resume, now);
         queue.group_controlled(3, serial, true, now);
@@ -1100,7 +1189,7 @@ mod tests {
             "late readiness cannot authorize a retry"
         );
         queue.group_ready(2, second);
-        queue.done(1, 0, now);
+        queue.done(1, 0, now, |_| false);
         queue.advance_brake(now);
         assert!(
             newer.try_recv().is_err(),
@@ -1409,7 +1498,7 @@ mod tests {
             "passing reopened after a backward clock correction"
         );
 
-        queue.done(1, 0, limit);
+        queue.done(1, 0, limit, |_| false);
         queue.admit(limit);
         assert!(matches!(
             head.try_recv(),
@@ -1448,7 +1537,7 @@ mod tests {
             );
         }
         assert_eq!(queue.status(now)[0].reservation, 6);
-        assert_eq!(queue.done(1, 8, now), 12);
+        assert_eq!(queue.done(1, 8, now, |_| false), 12);
         assert!(queue.status(now).is_empty());
     }
 }

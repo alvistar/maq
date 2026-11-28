@@ -57,7 +57,7 @@ per command: `--mem 12G -- ./rules.sh -j 3` declares the sum of what the script 
 
 ### `maq status [--json]`
 
-Lists the queue: id, state (`waiting`, `running`, `frozen`, `orphan`), memory request, reservation,
+Lists the queue: id, state (`waiting`, `running`, `frozen`, `orphan`, `lingering`), memory request, reservation,
 current footprint, wait time in milliseconds, attempt, cwd, command. A granted job holds its
 reservation while it waits to report `started`. `--json` gives the same fields plus `cpu_seconds`
 (user + system time summed over the job's process group, evidence only). If the most recent read
@@ -113,6 +113,8 @@ For INT, TERM and HUP:
 - When the caller owns the foreground of its controlling TTY, `maq run` gives that foreground
   to the command's process group while it runs. Keyboard Ctrl-C then reaches the command's
   group directly through the terminal.
+- Ctrl-Z is unsupported in v1. It stops the foreground command, while `maq run` keeps waiting
+  and the job keeps its reservation.
 
 ## 6. Wire protocol
 
@@ -130,7 +132,7 @@ Client → daemon:
 | `group_controlled` | `serial`, `applied` |
 | `exiting` | — |
 | `exit_thawed` | — |
-| `redeclare` | `pgid` (absent while waiting), `mem`, `enqueued_at`, `attempt` |
+| `redeclare` | same fields as `request`; running clients add `pgid`, `started_at` (Unix milliseconds), and `exiting` when forwarding an exit signal |
 | `done` | `exit`, `peak` |
 | `cancel` | — |
 | `status` | — |
@@ -162,18 +164,28 @@ released a stopped group for exit.
 After `cliff_kill`, `maq run` waits for the group to exit, then sends a new `request` with
 `at_head: true` and `attempt: 2`. After a second `cliff_kill` it exits 137.
 
-**Versions.** The daemon accepts its own version N and N−1, so clients started before an upgrade can
-re-declare their jobs. Any other version: the client exits 125 with `run maq service install`.
+`argv`, `cwd` and status `command` carry valid UTF-8 as JSON strings and other byte strings as
+`{"hex":"ff"}`. Text status quotes UTF-8 strings and formats byte strings with `b"\xff"` escapes.
+Clients treat an unfamiliar waiting reason as a generic wait.
+
+**Versions.** The daemon accepts its own version N (currently 2) and N−1 and returns the
+negotiated version in `welcome`. Other versions get a refusal and the client exits 125
+with `run maq service install`. Protocol 1 sessions receive only the original `memory` and
+`head` wait reasons, `hex:` strings for non-UTF-8 status fields, and `orphan` for lingering jobs.
 
 **Orphan.** If the socket drops without `done` while the daemon runs, the job becomes an **Orphan**: it
-keeps its reservation while its process group has processes. The brake applies the ownership rule in
-§10. Nobody requeues the orphan.
+keeps its reservation and remains measured while its process group has processes. If the direct
+command exits and leaves other processes in its group, `maq run` returns the command's status and the
+daemon shows the job as **lingering**. Neither state is requeued. The brake and cliff skip their
+ownerless groups. A recorded freeze and reservation stay until the group is confirmed empty.
 
 ## 7. Restart without a state file
 
 The daemon keeps no state on disk. When the socket drops, each `maq run` reconnects (30 s retry) and
 sends `redeclare`. A freshly started daemon waits `restart_wait` (5 s) before any new admission; waiting
-jobs keep their place by `enqueued_at`. Accepted gap: a command whose `maq run` died with SIGKILL during
+jobs keep their place by `enqueued_at`. A live client thaws its group on disconnect and
+redeclares it with its resolved memory request. An empty advisory lock file serializes socket
+ownership and lets a replacement safely reclaim a socket after an abrupt exit. Accepted gap: a command whose `maq run` died with SIGKILL during
 the restart runs on unseen.
 
 ## 8. Measurement (one tick per second)
@@ -221,7 +233,8 @@ The owning client delivers the signal while it still holds the command's unreape
 The condition can change after authorization while the action is crossing the socket.
 The daemon selects groups by the order in which their starts were recorded. Without an owning
 client the brake cannot establish group identity at delivery. It skips that group, keeps any
-freeze reservation while the group lives and continues servicing connected jobs.
+freeze reservation while the group lives and continues servicing connected jobs. A reconnecting
+owner thaws its group before redeclaring it.
 
 - **Freeze**: when the 5 s average of nc/c < 1.0, SIGSTOP the newest running job's process group. At
   least 20 s between two freezes. Repeat while the condition holds, until only the oldest runs. When the
@@ -252,7 +265,8 @@ victim's process group, `cliff_kill` to its client. At least 10 s before the nex
 ## 12. Config
 
 `~/Library/Application Support/maq/config.toml`; every key optional, its default in the binary; read at
-daemon start (`maq service install` restarts it).
+daemon start (`maq service install` restarts it). Unknown keys and invalid values fail startup.
+Memory strings use integer `G` or `M` units. Durations use integer `s`, `m` or `h` units.
 
 | key | default |
 |---|---|

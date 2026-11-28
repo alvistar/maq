@@ -15,6 +15,7 @@ stale_after: 2027-02-28
 # Project state — the evidence
 
 **Working:**
+- 2026-11-28: the native tests in `tests/run_daemon.rs` exercised SIGKILL recovery, competing starts, waiting order and retained reservations, protocol compatibility, and a service dry run. The checked-in configuration table exercises the binary defaults.
 - 2026-11-28: the native tests in `tests/run_daemon.rs` exercised the binary through a temporary socket, including contention, status, and signal delivery. Admission at the head limit was exercised with an injected time in `src/queue.rs`.
 - 2026-11-28: an injected clock and readings exercised admission through pressure and footprint changes. The [counter playbook](/playbooks/read-macos-memory-counters.md) records the Apple Silicon `vm_stat` comparison. Cliff readings are evidence for tuning.
 - 2026-11-28: a fake clock and readings exercised the brake's ordering, damping and reservations. A native process test stopped and continued a command and observed its exit after TERM. The [real-pressure load run](/playbooks/load-test-the-brake.md) is still owed.

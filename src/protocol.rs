@@ -1,10 +1,15 @@
-use std::io;
+use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{ffi::OsStr, fmt, io};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeOwned},
+};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
+pub(crate) const PREVIOUS_VERSION: u32 = VERSION - 1;
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(60);
 // macOS already limits the argv passed to exec. Leave room for JSON escaping and metadata.
 const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -19,6 +24,7 @@ pub(crate) enum ClientMessage {
         v: u32,
     },
     Request(Request),
+    Redeclare(Redeclaration),
     Started {
         pgid: i32,
         #[serde(default)]
@@ -41,14 +47,82 @@ pub(crate) enum ClientMessage {
     Status,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Request {
     pub(crate) mem: Option<u64>,
     pub(crate) enqueued_at: u64,
-    pub(crate) cwd: String,
-    pub(crate) argv: Vec<String>,
+    pub(crate) cwd: WireString,
+    pub(crate) argv: Vec<WireString>,
     pub(crate) attempt: u32,
     pub(crate) at_head: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Redeclaration {
+    #[serde(flatten)]
+    pub(crate) request: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pgid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) exiting: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum WireString {
+    Text(String),
+    Bytes {
+        #[serde(deserialize_with = "parse_hex")]
+        hex: String,
+    },
+}
+
+fn parse_hex<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let hex = String::deserialize(input)?;
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(de::Error::custom("expected paired hexadecimal digits"));
+    }
+    Ok(hex)
+}
+
+impl From<&OsStr> for WireString {
+    fn from(value: &OsStr) -> Self {
+        if let Some(text) = value.to_str() {
+            Self::Text(text.to_owned())
+        } else {
+            let bytes = value.as_encoded_bytes();
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            Self::Bytes { hex }
+        }
+    }
+}
+
+impl fmt::Debug for WireString {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => fmt::Debug::fmt(text, output),
+            Self::Bytes { hex } => {
+                output.write_str("b\"")?;
+                for start in (0..hex.len()).step_by(2) {
+                    write!(output, "\\x{}", &hex[start..start + 2])?;
+                }
+                output.write_str("\"")
+            }
+        }
+    }
+}
+
+impl WireString {
+    fn downgrade(&mut self) {
+        if let Self::Bytes { hex } = self {
+            *self = Self::Text(format!("hex:{hex}"));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +132,7 @@ pub(crate) enum State {
     Running,
     Frozen,
     Orphan,
+    Lingering,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +150,9 @@ pub(crate) enum Reason {
     Pressure,
     Measurement,
     Brake,
+    Restart,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -130,9 +208,21 @@ pub(crate) struct JobStatus {
     pub(crate) footprint: Option<u64>,
     pub(crate) wait_time: u64,
     pub(crate) attempt: u32,
-    pub(crate) cwd: String,
-    pub(crate) command: Vec<String>,
+    pub(crate) cwd: WireString,
+    pub(crate) command: Vec<WireString>,
     pub(crate) cpu_seconds: Option<f64>,
+}
+
+impl JobStatus {
+    pub(crate) fn downgrade(&mut self) {
+        if self.state == State::Lingering {
+            self.state = State::Orphan;
+        }
+        self.cwd.downgrade();
+        for argument in &mut self.command {
+            argument.downgrade();
+        }
+    }
 }
 
 pub(crate) fn timestamp(now: SystemTime) -> u64 {
@@ -194,7 +284,8 @@ impl Frame {
             self.bytes.extend_from_slice(&available[..count]);
             reader.consume(count);
             if end.is_some() {
-                let result = serde_json::from_slice(&self.bytes).map_err(io::Error::other);
+                let result = serde_json::from_slice(&self.bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
                 self.bytes.clear();
                 return result.map(Some);
             }
