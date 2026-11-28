@@ -120,10 +120,14 @@ fn budget_request() -> String {
 }
 
 fn hold_budget(daemon: &Daemon) -> Job {
+    hold_request(daemon, &budget_request())
+}
+
+fn hold_request(daemon: &Daemon, request: &str) -> Job {
     let job = Job::start(daemon.maq().args([
         "run",
         "--mem",
-        &budget_request(),
+        request,
         "--",
         "/bin/sh",
         "-c",
@@ -311,8 +315,8 @@ fn run_reports_a_short_commands_peak_only_when_it_exceeds_the_request() {
 
 #[test]
 fn reports_default_request_and_releases_budget_on_done() {
-    let daemon = Daemon::start();
-    let mut first = hold_budget(&daemon);
+    let daemon = Daemon::start_configured("budget = \"4G\"\nrestart_wait = \"0s\"");
+    let mut first = hold_request(&daemon, "4G");
     let second = Job::start(daemon.maq().args(["run", "--", "/bin/echo", "admitted"]));
     assert_eq!(second.line(), "maq: no --mem specified, requesting 4G");
     assert_eq!(
@@ -1225,7 +1229,7 @@ impl Drop for Daemon {
 
 #[test]
 fn starts_a_command_through_a_private_socket_and_reports_its_exit() {
-    let daemon = Daemon::start();
+    let daemon = Daemon::start_configured("budget = \"6G\"\nrestart_wait = \"0s\"");
     assert_eq!(
         fs::metadata(&daemon.socket)
             .expect("test setup or command failed")
@@ -1234,19 +1238,19 @@ fn starts_a_command_through_a_private_socket_and_reports_its_exit() {
             & 0o777,
         0o600
     );
-    let output = daemon
-        .maq()
-        .args(["run", "--mem", "6G", "--", "/usr/bin/true"])
-        .output()
-        .expect("test setup or command failed");
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(output.stderr, b"maq: granted\n");
-    let output = daemon
-        .maq()
-        .args(["run", "--mem", "6G", "--", "/bin/sh", "-c", "exit 42"])
-        .output()
-        .expect("test setup or command failed");
-    assert_eq!(output.status.code(), Some(42));
+    for (command, code) in [
+        (&["/usr/bin/true"][..], 0),
+        (&["/bin/sh", "-c", "exit 42"][..], 42),
+    ] {
+        let job = Job::start(
+            daemon
+                .maq()
+                .args(["run", "--mem", "6G", "--"])
+                .args(command),
+        );
+        assert_eq!(job.line(), "maq: granted");
+        assert_eq!(job.finish().status.code(), Some(code));
+    }
     for invalid in ["6", "6GB", "18446744073709551615G", "+6G", "6\nG"] {
         let output = daemon
             .maq()
