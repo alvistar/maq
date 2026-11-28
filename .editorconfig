@@ -8,5 +8,9 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
-[*.{yml,yaml,toml,json,md}]
+[*.{yml,yaml,toml,json}]
 indent_size = 2
+
+# Markdown list continuations follow the marker width (3 spaces after "1. ").
+[*.md]
+indent_size = unset
