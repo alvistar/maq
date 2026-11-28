@@ -19,7 +19,7 @@ use crate::measurement::{CliffCounters, CounterReader};
 use crate::protocol::{
     self, ClientMessage, DaemonMessage, Frame, PREVIOUS_VERSION, Reason, VERSION,
 };
-use crate::queue::{JobId, Queue, Replies};
+use crate::queue::{GroupControl, JobId, Queue, Replies};
 
 enum Event {
     Message(JobId, ClientMessage, Replies),
@@ -153,7 +153,7 @@ async fn serve(
                 handle_event(&mut queue, event, received_at);
                 drain_events(&mut queue, &mut incoming, received_at);
                 let checked_at = now();
-                queue.advance_brake(checked_at);
+                queue.advance_control(checked_at);
                 queue.admit(checked_at);
             }
             _ = tick.tick() => {
@@ -161,7 +161,7 @@ async fn serve(
                 queue.reap_orphans(ffi::group_exists);
                 sample_tick(&mut queue, &counters, &mut log, now());
                 let checked_at = now();
-                queue.advance_brake(checked_at);
+                queue.advance_control(checked_at);
                 queue.admit(checked_at);
             }
         }
@@ -190,7 +190,20 @@ fn handle_event(queue: &mut Queue, event: Event, now: SystemTime) {
         Event::Message(id, ClientMessage::Redeclare(declaration), replies) => {
             queue.redeclare(id, declaration, replies, now);
         }
-        Event::Message(id, ClientMessage::Started { pgid, control }, _) => {
+        Event::Message(
+            id,
+            ClientMessage::Started {
+                pgid,
+                control,
+                cliff_control,
+            },
+            _,
+        ) => {
+            let control = match (control, cliff_control) {
+                (true, true) => GroupControl::Cliff,
+                (true, false) => GroupControl::Brake,
+                (false, _) => GroupControl::None,
+            };
             queue.started(id, pgid, control);
         }
         Event::Message(id, ClientMessage::GroupReady { serial }, _) => {
@@ -264,6 +277,13 @@ fn sample_tick(
             None
         }
     };
+    queue.observe_cliff(now, cliff);
+    if queue.cliff_has_no_victim() {
+        let _ = writeln!(
+            messages,
+            "cliff near: no eligible queue job to kill. Pressure may come from outside the queue or from ownerless groups"
+        );
+    }
     if log.sink.try_send(messages).is_ok() {
         log.previous_cliff = cliff;
         log.skipped = 0;
@@ -340,6 +360,121 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::PermissionDenied
         );
+    }
+
+    struct Counters(Option<CliffCounters>);
+    impl CounterReader for Counters {
+        fn pressure(&self) -> io::Result<Pressure> {
+            Err(io::Error::other("no pressure sample"))
+        }
+        fn job_usage(&self, _pgid: i32) -> io::Result<JobUsage> {
+            unreachable!("no jobs to measure")
+        }
+        fn cliff(&self) -> io::Result<CliffCounters> {
+            self.0.ok_or_else(|| io::Error::other("no cliff sample"))
+        }
+    }
+
+    #[test]
+    fn cliff_tick_logs_each_threshold_only_when_near_and_no_victim_exists() {
+        const MIB: u64 = 1024 * 1024;
+        let safe = CliffCounters {
+            segments: 89,
+            segment_limit: 100,
+            compressed_pages: 89,
+            compressed_page_limit: 100,
+            swap_total_bytes: 1024 * MIB,
+            swap_used_bytes: 768 * MIB,
+            swap_free_bytes: 256 * MIB,
+            vm_disk_free_bytes: 7936 * MIB,
+        };
+        let low = CliffCounters {
+            swap_free_bytes: 255 * MIB,
+            vm_disk_free_bytes: 8192 * MIB,
+            ..safe
+        };
+        let growing = CliffCounters {
+            swap_total_bytes: 2048 * MIB,
+            ..low
+        };
+        let mut queue = Queue::new(Config::default(), 100);
+        let (sink, output) = sync_channel(1);
+        let mut log = TickLog {
+            sink,
+            previous_cliff: None,
+            skipped: 0,
+        };
+        let mut check = |second, counters, near| {
+            let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second);
+            sample_tick(&mut queue, &Counters(counters), &mut log, now);
+            let messages = output.try_recv().expect("tick report");
+            if near {
+                assert!(
+                    messages.contains("outside the queue or from ownerless groups"),
+                    "{messages}"
+                );
+            }
+            assert_eq!(
+                messages.contains("no eligible queue job to kill"),
+                near,
+                "second {second}: {messages}"
+            );
+        };
+        for (i, (sample, near)) in [
+            (safe, false),
+            (
+                CliffCounters {
+                    segments: 90,
+                    ..safe
+                },
+                true,
+            ),
+            (
+                CliffCounters {
+                    compressed_pages: 90,
+                    ..safe
+                },
+                true,
+            ),
+            (
+                CliffCounters {
+                    vm_disk_free_bytes: safe.vm_disk_free_bytes - 1,
+                    ..safe
+                },
+                true,
+            ),
+            (
+                CliffCounters {
+                    segment_limit: 0,
+                    compressed_page_limit: 0,
+                    ..safe
+                },
+                false,
+            ),
+            (
+                CliffCounters {
+                    vm_disk_free_bytes: u64::MAX,
+                    ..safe
+                },
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            check(u64::try_from(i).expect("fixture time"), Some(sample), near);
+        }
+        for second in 6..=22 {
+            check(second, Some(low), second == 22);
+        }
+        for second in 23..=38 {
+            check(second, Some(growing), false);
+        }
+        check(39, None, false);
+        check(40, Some(growing), false);
+        check(57, Some(growing), false);
+        check(58, Some(safe), false);
+        check(59, Some(low), false);
     }
 
     #[test]

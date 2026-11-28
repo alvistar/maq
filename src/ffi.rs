@@ -270,6 +270,26 @@ fn group_pids(pgid: i32) -> io::Result<Vec<i32>> {
     }
 }
 
+pub(crate) fn group_has_live_members(pgid: i32) -> io::Result<bool> {
+    let members = group_pids(pgid)?;
+    for &pid in members.iter().filter(|&&pid| pid != pgid) {
+        // SAFETY: getpgid only queries the live process named by the PID.
+        let group = unsafe { libc::getpgid(pid) };
+        if group == pgid {
+            return Ok(true);
+        }
+        if group == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+    }
+    // Check whether another member appeared while the original list was inspected.
+    // Zombies can appear in both snapshots but getpgid does not report them as live.
+    Ok(group_pids(pgid)? != members)
+}
+
 pub(crate) fn child_has_exited(pid: i32) -> io::Result<bool> {
     // Darwin <sys/signal.h> values, not yet exposed by libc on macOS.
     const CLD_EXITED: libc::c_int = 1;
@@ -419,7 +439,7 @@ pub(crate) fn prepare_command(
 fn announce_started(socket: RawFd, pgid: i32) -> io::Result<()> {
     // Announce from the child before exec: EOF before this frame means no command ran.
     // No allocation or shared runtime state may be used after fork.
-    const SUFFIX: &[u8] = b",\"control\":true}\n";
+    const SUFFIX: &[u8] = b",\"control\":true,\"cliff_control\":true}\n";
     let mut frame = [0u8; STARTED_PREFIX.len() + 10 + SUFFIX.len()];
     frame[..STARTED_PREFIX.len()].copy_from_slice(STARTED_PREFIX);
     let mut number = pgid.unsigned_abs();
