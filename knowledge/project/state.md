@@ -19,13 +19,14 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 
 **Working:**
 - `maq run` and `maq status` use a per-user daemon with Grant-based admission by declared memory request. [code]
+- The release scaffold checks `VERSION` and generates the Apple Silicon archive and Homebrew formula locally. [code]
 
 **Not yet built:**
 - Measurement tick, pressure gate, reservation that follows the footprint. [spec]
 - Brake: freeze newest, resume oldest, damping. [spec]
 - Cliff: thresholds, victim choice, requeue at the head, exit 137. [spec]
 - Restart without a state file, orphans, protocol N and N−1, `maq service`, `config.toml`. [spec]
-- Release through `dist` and the `alvistar/homebrew-tap` formula. [spec]
+- First Homebrew release after `maq run` works and the owner configures tap access. [spec]
 
 **Known issues:**
 - None known.

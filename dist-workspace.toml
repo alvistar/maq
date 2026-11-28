@@ -1,0 +1,14 @@
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+targets = ["aarch64-apple-darwin"]
+installers = ["homebrew"]
+tap = "alvistar/homebrew-tap"
+publish-jobs = ["homebrew"]
+source-tarball = false
+pr-run-mode = "plan"
+# The generated plan job carries .github/patches/release-version-gate.patch.
+allow-dirty = ["ci"]

@@ -54,3 +54,4 @@ Rules the gate enforces:
 - [unix-socket-not-xpc](/decisions/unix-socket-not-xpc.md) — maq run and the daemon talk newline-delimited JSON over a Unix socket; XPC was rejected for thin Rust bindings and hard debugging.
 - [no-state-file-clients-redeclare](/decisions/no-state-file-clients-redeclare.md) — A daemon restart forgets nothing because each maq run reconnects and re-declares its job; maq keeps no state on disk.
 - [Keep the caller's controlling terminal](/decisions/caller-terminal-foreground.md) — A foreground job receives the caller's real terminal and keyboard signals directly.
+- [The Homebrew tap advances with stable releases](/decisions/homebrew-tap-advances.md) — A delayed release retry preserves the newest stable formula, and replaying a completed publication verifies what is already there.

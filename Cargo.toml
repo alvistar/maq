@@ -3,9 +3,13 @@ name = "maq"
 version = "0.1.0"
 edition = "2024"
 description = "Memory-aware queue for long commands on one Mac"
-repository = "https://github.com/alvistar/maq"
+repository = "https://github.com/alvistar/maq.git"
+homepage = "https://github.com/alvistar/maq"
 license = "MIT"
 publish = false
+
+[package.metadata.dist]
+dist = true
 
 [dependencies]
 libc = "0.2"
@@ -15,6 +19,9 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+[profile.dist]
+inherits = "release"
 
 [lints.rust]
 unsafe_code = "deny"
