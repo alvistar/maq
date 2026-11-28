@@ -1,13 +1,22 @@
 #![allow(unsafe_code)]
 
+use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::mem::size_of_val;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::time::Duration;
 
+use crate::measurement::{CliffCounters, CounterReader, JobUsage, Pressure, PressureLevel};
 use crate::protocol::STARTED_PREFIX;
+
+unsafe extern "C" {
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
 
 fn zero(result: libc::c_int) -> io::Result<()> {
     if result == 0 {
@@ -18,23 +27,256 @@ fn zero(result: libc::c_int) -> io::Result<()> {
 }
 
 pub(crate) fn physical_ram() -> io::Result<u64> {
-    let mut bytes = 0u64;
-    let mut len = size_of_val(&bytes);
-    // SAFETY: the sysctl name is null-terminated and the result buffer is writable.
+    // SAFETY: hw.memsize is a uint64_t sysctl.
+    let bytes = unsafe { sysctl::<u64>(c"hw.memsize") }?;
+    if bytes > 0 {
+        Ok(bytes)
+    } else {
+        Err(io::Error::other("hw.memsize did not return physical RAM"))
+    }
+}
+
+// T must be the C representation of this sysctl, with every bit pattern valid.
+unsafe fn sysctl<T>(name: &CStr) -> io::Result<T> {
+    let mut value = std::mem::MaybeUninit::<T>::zeroed();
+    let mut len = size_of::<T>();
+    // SAFETY: the name is null-terminated and the buffer holds len bytes.
     zero(unsafe {
         libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut bytes).cast(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
             &raw mut len,
             std::ptr::null_mut(),
             0,
         )
     })?;
-    if len == size_of_val(&bytes) && bytes > 0 {
-        Ok(bytes)
+    if len == size_of::<T>() {
+        // SAFETY: the caller guarantees this sysctl returns a valid T.
+        Ok(unsafe { value.assume_init() })
     } else {
-        Err(io::Error::other("hw.memsize did not return physical RAM"))
+        Err(io::Error::other(format!("{name:?} returned {len} bytes")))
     }
+}
+
+pub(crate) struct MacCounters;
+
+impl CounterReader for MacCounters {
+    #[allow(
+        deprecated,
+        reason = "use the Apple Mach ABI already available in libc"
+    )]
+    fn pressure(&self) -> io::Result<Pressure> {
+        let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: the buffer holds count Mach integers. Release the acquired send right.
+        let result = unsafe {
+            let host = libc::mach_host_self();
+            let result = libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                stats.as_mut_ptr().cast(),
+                &raw mut count,
+            );
+            mach_port_deallocate(libc::mach_task_self(), host);
+            result
+        };
+        let compressor_offset = std::mem::offset_of!(libc::vm_statistics64, compressor_page_count);
+        if result != libc::KERN_SUCCESS
+            || count as usize * size_of::<libc::integer_t>() < compressor_offset + size_of::<u32>()
+        {
+            return Err(io::Error::other(format!(
+                "host_statistics64 returned Mach status {result} and {count} integers"
+            )));
+        }
+        // SAFETY: all fields are integers and any unreturned tail is initialized to zero.
+        let stats = unsafe { stats.assume_init() };
+        Ok(Pressure {
+            // Darwin's free_count already includes speculative pages.
+            noncompressed_pages: u64::from(stats.free_count)
+                + u64::from(stats.active_count)
+                + u64::from(stats.inactive_count),
+            compressor_pages: stats.compressor_page_count,
+            // SAFETY: the pressure level sysctl returns a C int.
+            level: match unsafe { sysctl::<i32>(c"kern.memorystatus_vm_pressure_level") }? {
+                1 => PressureLevel::Normal,
+                2 => PressureLevel::Warning,
+                4 => PressureLevel::Critical,
+                _ => PressureLevel::Unknown,
+            },
+        })
+    }
+
+    fn job_usage(&self, pgid: i32) -> io::Result<JobUsage> {
+        let mut footprint: u64 = 0;
+        let mut cpu_ticks: u64 = 0;
+        for pid in group_pids(pgid)? {
+            if !in_group(pid, pgid) {
+                continue;
+            }
+            // SAFETY: libproc writes the fixed-size V0 C record to an aligned buffer.
+            let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+            let result = zero(unsafe {
+                libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast())
+            });
+            if !in_group(pid, pgid) {
+                continue;
+            }
+            result?;
+            // SAFETY: a successful V0 call initialized the entire record.
+            let usage = unsafe { usage.assume_init() };
+            if usage.ri_proc_exit_abstime == 0 {
+                footprint = footprint.saturating_add(usage.ri_phys_footprint);
+            }
+            cpu_ticks = cpu_ticks
+                .saturating_add(usage.ri_user_time)
+                .saturating_add(usage.ri_system_time);
+        }
+        Ok(JobUsage {
+            footprint,
+            cpu_seconds: cpu_seconds(cpu_ticks)?,
+        })
+    }
+
+    fn cliff(&self) -> io::Result<CliffCounters> {
+        // SAFETY: the compressor sysctls return unsigned 32-bit counters and swapusage
+        // returns a C xsw_usage. Use separate sysctls so limits can change between ticks.
+        unsafe {
+            let swap = sysctl::<libc::xsw_usage>(c"vm.swapusage")?;
+            let mut disk = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            zero(libc::statfs(
+                c"/System/Volumes/VM".as_ptr(),
+                disk.as_mut_ptr(),
+            ))?;
+            let disk = disk.assume_init();
+            Ok(CliffCounters {
+                segments: u64::from(sysctl::<u32>(c"vm.compressor.segment.total")?),
+                segment_limit: u64::from(sysctl::<u32>(c"vm.compressor.segment.limit")?),
+                compressed_pages: u64::from(sysctl::<u32>(
+                    c"vm.compressor_segment_pages_compressed",
+                )?),
+                compressed_page_limit: u64::from(sysctl::<u32>(
+                    c"vm.compressor_segment_pages_compressed_limit",
+                )?),
+                swap_total_bytes: swap.xsu_total,
+                swap_used_bytes: swap.xsu_used,
+                swap_free_bytes: swap.xsu_avail,
+                vm_disk_free_bytes: disk.f_bavail.saturating_mul(u64::from(disk.f_bsize)),
+            })
+        }
+    }
+}
+
+#[allow(
+    deprecated,
+    reason = "use the Apple Mach ABI already available in libc"
+)]
+fn cpu_seconds(ticks: u64) -> io::Result<f64> {
+    let mut timebase = [0u32; 2];
+    // SAFETY: Mach's writable timebase record is a numerator and denominator, both u32.
+    let result = unsafe { libc::mach_timebase_info(timebase.as_mut_ptr().cast()) };
+    let [numerator, denominator] = timebase;
+    if result != libc::KERN_SUCCESS || denominator == 0 {
+        return Err(io::Error::other(format!(
+            "mach_timebase_info returned Mach status {result}"
+        )));
+    }
+    // proc_pid_rusage returns Mach ticks, which are not nanoseconds on Apple Silicon.
+    let nanos = u128::from(ticks) * u128::from(numerator) / u128::from(denominator);
+    Ok(Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)).as_secs_f64())
+}
+
+fn in_group(pid: i32, expected_group: i32) -> bool {
+    const INCLUDE_ZOMBIES: u64 = 1;
+    // SAFETY: getpgid queries a positive pid without modifying a process.
+    let group = unsafe { libc::getpgid(pid) };
+    if group != -1 {
+        return group == expected_group;
+    }
+
+    // getpgid omits zombies, but libproc can still verify their membership and CPU time.
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+    let len = i32::try_from(size_of::<libc::proc_bsdshortinfo>()).expect("small C record");
+    // SAFETY: the BSD short info flavor writes at most len bytes to the C record.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            INCLUDE_ZOMBIES,
+            info.as_mut_ptr().cast(),
+            len,
+        )
+    };
+    if read != len {
+        return false;
+    }
+    // SAFETY: the kernel returned the full initialized record for this process.
+    let info = unsafe { info.assume_init() };
+    u32::try_from(expected_group).is_ok_and(|group| info.pbsi_pgid == group)
+}
+
+fn group_pids(pgid: i32) -> io::Result<Vec<i32>> {
+    // Darwin's <sys/proc_info.h>. The kernel filters the list by pgid.
+    const PROC_PGRP_ONLY: u32 = 2;
+    let group = u32::try_from(pgid)
+        .ok()
+        .filter(|&id| id > 1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group"))?;
+    // SAFETY: a null buffer requests the kernel's size estimate in bytes.
+    let mut bytes = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group, std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    loop {
+        let capacity = usize::try_from(bytes).map_err(io::Error::other)? / size_of::<i32>();
+        let mut pids = vec![0i32; capacity];
+        // SAFETY: the kernel's size estimate is in whole pids, and the buffer holds bytes.
+        // libproc returns zero for both a vanished group and an error; clear errno first.
+        let count = unsafe {
+            *libc::__error() = 0;
+            libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), bytes)
+        };
+        if count <= 0 {
+            let error = io::Error::last_os_error();
+            return if count == 0 && error.raw_os_error() == Some(0) {
+                Ok(Vec::new())
+            } else {
+                Err(error)
+            };
+        }
+        if count < bytes {
+            pids.truncate(usize::try_from(count).map_err(io::Error::other)? / size_of::<i32>());
+            return Ok(pids);
+        }
+        // A full buffer can mean the group grew between the size query and the read.
+        bytes = bytes
+            .checked_mul(2)
+            .ok_or_else(|| io::Error::other("process group list too large"))?;
+    }
+}
+
+pub(crate) fn child_has_exited(pid: i32) -> io::Result<bool> {
+    let id = u32::try_from(pid).map_err(io::Error::other)?;
+    let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: pid identifies our child and status is writable. WNOWAIT leaves it
+    // available for the usual wait and for reading its final resource usage.
+    zero(unsafe {
+        libc::waitid(
+            libc::P_PID,
+            id,
+            status.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    })?;
+    // SAFETY: waitid populated the exit status or left the zeroed record untouched.
+    Ok(unsafe { status.assume_init().si_pid() } == pid)
+}
+
+pub(crate) fn process_peak(pid: i32) -> io::Result<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
+    // SAFETY: libproc writes a V4 record to this aligned, writable buffer.
+    zero(unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) })?;
+    // SAFETY: the successful call initialized the entire V4 record.
+    Ok(unsafe { usage.assume_init() }.ri_lifetime_max_phys_footprint)
 }
 
 pub(crate) fn private_socket_umask() {

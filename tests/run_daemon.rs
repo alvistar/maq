@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -130,6 +131,181 @@ fn hold_budget(daemon: &Daemon) -> Job {
     assert_eq!(job.line(), "maq: granted");
     assert_eq!(job.line(), "holder ready");
     job
+}
+
+#[test]
+fn status_reports_measured_footprint_and_cpu_for_a_live_job() {
+    let daemon = Daemon::start();
+    let mut job = Job::start(daemon.maq().args([
+        "run",
+        "--mem",
+        "1G",
+        "--",
+        "/usr/bin/perl",
+        "-MTime::HiRes=clock_gettime,CLOCK_PROCESS_CPUTIME_ID",
+        "-e",
+        "my $worker = fork(); die 'fork failed' unless defined $worker; \
+        if ($worker) { print STDERR qq(worker $worker\n); scalar <STDIN>; waitpid($worker, 0); exit 0 } \
+        my $start = clock_gettime(CLOCK_PROCESS_CPUTIME_ID); \
+        1 while clock_gettime(CLOCK_PROCESS_CPUTIME_ID) - $start < 0.25; \
+        exit 0;",
+    ]));
+    assert_eq!(job.line(), "maq: granted");
+    let worker = job.line();
+    let worker = worker.strip_prefix("worker ").expect("measured worker pid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = Command::new("/bin/ps")
+            .args(["-p", worker, "-o", "state="])
+            .output()
+            .expect("worker process state");
+        if String::from_utf8_lossy(&status.stdout)
+            .trim_start()
+            .starts_with('Z')
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker did not exit");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let out = daemon
+            .maq()
+            .args(["status", "--json"])
+            .output()
+            .expect("status JSON");
+        assert!(out.status.success());
+        let jobs: Value = serde_json::from_slice(&out.stdout).expect("status JSON");
+        if jobs[0]["cpu_seconds"]
+            .as_f64()
+            .is_some_and(|seconds| (0.24..1.0).contains(&seconds))
+        {
+            assert!(jobs[0]["footprint"].as_u64().is_some_and(|bytes| bytes > 0));
+            assert_eq!(jobs[0]["reservation"], 1_073_741_824);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live job should report the quarter-second spent on CPU: {jobs}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let out = daemon.maq().arg("status").output().expect("text status");
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).expect("text status as UTF-8");
+    let footprint = text.lines().nth(1).and_then(|line| line.split('\t').nth(4));
+    assert!(
+        matches!(footprint, Some(value) if value != "-" && value != "0G"),
+        "{text}"
+    );
+
+    job.release();
+    assert!(job.finish().status.success());
+}
+
+#[test]
+fn daemon_logs_cliff_counters_and_changes_on_consecutive_ticks() {
+    let mut daemon = Daemon::start_with(Command::new(MAQ).arg("daemon").stderr(Stdio::piped()));
+    let stderr = daemon.child.stderr.take().expect("daemon stderr pipe");
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.starts_with("maq: cliff counters=") && send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    for delta in ["delta=None", "delta=Some("] {
+        let line = recv
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cliff tick");
+        assert!(line.contains(delta), "{line}");
+        for field in [
+            "segments",
+            "segment_limit",
+            "compressed_pages",
+            "compressed_page_limit",
+            "swap_total_bytes",
+            "swap_used_bytes",
+            "swap_free_bytes",
+            "vm_disk_free_bytes",
+        ] {
+            assert!(line.contains(&format!("{field}: ")), "{line}");
+        }
+    }
+}
+
+#[test]
+fn daemon_serves_status_when_no_one_drains_its_tick_log() {
+    let (mut sink, _reader) = UnixStream::pair().expect("log socket pair");
+    sink.set_nonblocking(true).expect("fill log socket");
+    loop {
+        match sink.write(&[b'x'; 4096]) {
+            Ok(0) => panic!("log socket made no progress"),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("could not fill log socket: {error}"),
+        }
+    }
+    while matches!(sink.write(b"x"), Ok(1)) {}
+    sink.set_nonblocking(false).expect("blocking stderr");
+
+    let daemon = Daemon::start_with(Command::new(MAQ).arg("daemon").stderr(OwnedFd::from(sink)));
+    let job = Job::start(
+        daemon
+            .maq()
+            .args(["run", "--mem", "1G", "--", "/usr/bin/true"]),
+    );
+    // The gate starts unmeasured, so a grant proves a tick completed with the sink blocked.
+    let first = job.line();
+    if first == "maq: waiting for the pressure gate" {
+        assert_eq!(job.line(), "maq: granted");
+    } else {
+        assert_eq!(first, "maq: granted");
+    }
+    assert!(job.finish().status.success());
+    let mut status = daemon
+        .maq()
+        .args(["status", "--json"])
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("status process");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Some(code) = status.try_wait().expect("poll status") {
+            assert!(code.success());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = status.kill();
+    let _ = status.wait();
+    panic!("the daemon stopped serving status with a blocked log reader");
+}
+
+#[test]
+fn run_reports_a_short_commands_peak_only_when_it_exceeds_the_request() {
+    let daemon = Daemon::start();
+    for (request, exceeds) in [("1M", true), ("1G", false)] {
+        let job = Job::start(daemon.maq().args([
+            "run", "--mem", request, "--", "/usr/bin/perl", "-e",
+            "my $buffer = 'q' x (24 * 1024 * 1024); syswrite(STDOUT, substr($buffer, -1)); exit 42;",
+        ]));
+        assert_eq!(job.line(), "maq: granted");
+        let peak = job.stderr.recv_timeout(Duration::from_secs(3)).ok();
+        assert_eq!(job.finish().status.code(), Some(42));
+        if exceeds {
+            let peak = peak.expect("peak diagnostic for a short command");
+            assert!(
+                peak.starts_with("maq: peak ") && peak.ends_with(" > request 1M"),
+                "{peak}"
+            );
+        } else {
+            assert_eq!(peak, None);
+        }
+    }
 }
 
 #[test]
@@ -606,10 +782,15 @@ fn wire_reports_started_and_done_after_grant_and_cancel_while_waiting() {
             let started = read_frame(&mut wire);
             assert_eq!(started["type"], "started");
             assert!(started["pgid"].as_i64().is_some_and(|pgid| pgid > 1));
-            assert_eq!(
-                read_frame(&mut wire),
-                serde_json::json!({"type":"done","exit":42,"peak":0})
-            );
+            let done = read_frame(&mut wire);
+            assert_eq!(done["type"], "done");
+            assert_eq!(done["exit"], 42);
+            assert!(done["peak"].as_u64().is_some_and(|bytes| bytes > 0));
+            wire.get_mut()
+                .write_all(b"{\"type\":\"finished\",\"peak\":2147483648}\n")
+                .expect("peak reply");
+            assert_eq!(job.line(), "maq: granted");
+            assert_eq!(job.line(), "maq: peak 2G > request 1G");
             assert_eq!(job.finish().status.code(), Some(42));
         } else {
             wire.get_mut().write_all(b"{\"type\":\"state\",\"state\":\"waiting\",\"reason\":\"head\",\"position\":2,\"need\":1073741824,\"free\":0}\n")

@@ -13,6 +13,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::{self, Instant};
 
 use crate::cli::{diagnostic, memory};
+use crate::config::Config;
 use crate::ffi;
 use crate::protocol::{
     self, ClientMessage, DaemonMessage, Frame, JobStatus, Reason, Request, State, VERSION,
@@ -164,31 +165,58 @@ pub(crate) async fn run(path: &Path, mem: Option<u64>, argv: &[OsString]) -> io:
         sent = session.send(&request) => sent?,
     }
 
-    let (id, nice) =
-        match wait_for_grant(&mut session, &mut signals, mem.is_none(), diagnostic).await? {
-            WaitResult::Grant { id, nice } => (id, nice),
+    let (id, nice, memory_request) =
+        match wait_for_grant(&mut session, &mut signals, mem, diagnostic).await? {
+            WaitResult::Grant {
+                id,
+                nice,
+                memory_request,
+            } => (id, nice, memory_request),
             WaitResult::Cancelled(sig) => return Ok(128 + sig),
         };
-    let code = run_granted(&session, &mut signals, argv, id, nice).await;
-    // A broken connection cannot change the command's exit status.
-    let _ = session
-        .send(&ClientMessage::Done {
-            exit: code,
-            peak: 0,
-        })
-        .await;
+    let (code, command_peak) = run_granted(&session, &mut signals, argv, id, nice).await?;
+    let peak = report_done(&mut session, code, command_peak).await;
+    if let Some(request) = memory_request.filter(|&request| peak > request) {
+        diagnostic(format_args!(
+            "peak {} > request {}",
+            memory(peak),
+            memory(request)
+        ));
+    }
     Ok(code)
 }
 
+async fn report_done(session: &mut Session, exit: i32, command_peak: u64) -> u64 {
+    // A stalled or disconnected daemon cannot change the command's exit status.
+    let result = time::timeout(Config::default().tick, async {
+        session
+            .send(&ClientMessage::Done {
+                exit,
+                peak: command_peak,
+            })
+            .await?;
+        session.receive().await
+    })
+    .await;
+    match result {
+        Ok(Ok(DaemonMessage::Finished { peak })) => command_peak.max(peak),
+        _ => command_peak,
+    }
+}
+
 enum WaitResult {
-    Grant { id: u64, nice: u8 },
+    Grant {
+        id: u64,
+        nice: u8,
+        memory_request: Option<u64>,
+    },
     Cancelled(i32),
 }
 
 async fn wait_for_grant(
     session: &mut Session,
     signals: &mut Signals,
-    default: bool,
+    requested: Option<u64>,
     mut report: impl FnMut(String),
 ) -> io::Result<WaitResult> {
     let started = Instant::now();
@@ -196,6 +224,7 @@ async fn wait_for_grant(
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut position = None;
     let mut previous = None;
+    let mut memory_request = requested;
     loop {
         tokio::select! {
             biased;
@@ -205,7 +234,8 @@ async fn wait_for_grant(
             }
             message = session.receive() => match message? {
                 DaemonMessage::Accepted { mem } => {
-                    if default { report(format!("no --mem specified, requesting {}", memory(mem))); }
+                    if requested.is_none() { report(format!("no --mem specified, requesting {}", memory(mem))); }
+                    memory_request = Some(mem);
                 }
                 DaemonMessage::State { state: State::Waiting, reason, position: current, need, free } => {
                     position = Some(current);
@@ -213,6 +243,8 @@ async fn wait_for_grant(
                         Reason::Memory => format!("waiting for memory: need {}, {} free in budget",
                             memory(need), memory(free)),
                         Reason::Head => "waiting behind the head".into(),
+                        Reason::Pressure => "waiting for the pressure gate".into(),
+                        Reason::Measurement => "waiting for job measurements".into(),
                     };
                     if previous.as_ref() != Some(&label) {
                         previous = Some(label.clone());
@@ -221,7 +253,7 @@ async fn wait_for_grant(
                 }
                 DaemonMessage::Grant { id, nice } => {
                     report("granted".into());
-                    return Ok(WaitResult::Grant { id, nice });
+                    return Ok(WaitResult::Grant { id, nice, memory_request });
                 }
                 DaemonMessage::Refused { message } => return Err(io::Error::other(message)),
                 _ => return Err(io::Error::other("unexpected reply while waiting for grant")),
@@ -241,7 +273,9 @@ async fn run_granted(
     argv: &[OsString],
     id: u64,
     nice: u8,
-) -> i32 {
+) -> io::Result<(i32, u64)> {
+    // Subscribe before spawn so even a command that exits immediately wakes the waiter.
+    let mut child_exit = signal(SignalKind::child())?;
     let foreground = ffi::Foreground::capture();
     let mut command = command(argv);
     command.env("MAQ_JOB", id.to_string());
@@ -253,25 +287,49 @@ async fn run_granted(
     );
     let mut child = match tokio::process::Command::from(command).spawn() {
         Ok(child) => child,
-        Err(error) => return exec_error(&error),
+        Err(error) => return Ok((exec_error(&error), 0)),
     };
-    let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+    let pgid = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .ok_or_else(|| io::Error::other("spawned command has no process group"))?;
+    let mut peak = 0;
     let mut exiting = false;
-    loop {
+    let mut observe_exit = true;
+    let result = loop {
+        if observe_exit {
+            match ffi::child_has_exited(pgid) {
+                Ok(true) => {
+                    // Read the lifetime peak while the exited child is still waitable.
+                    peak = ffi::process_peak(pgid).unwrap_or_default();
+                    break child.wait().await;
+                }
+                Ok(false) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    diagnostic(error);
+                    observe_exit = false;
+                }
+            }
+        }
         tokio::select! {
             biased;
-            result = child.wait() => return match result {
-                Ok(status) => exit_code(status),
-                Err(error) => { diagnostic(error); SETUP_ERROR }
-            },
+            _ = child_exit.recv(), if observe_exit => {}
+            status = child.wait(), if !observe_exit => break status,
             sig = signals.recv() => {
-                if let Some(pgid) = pgid {
-                    let _ = ffi::signal_group(pgid, if exiting { libc::SIGKILL } else { sig });
-                }
+                let _ = ffi::signal_group(pgid, if exiting { libc::SIGKILL } else { sig });
                 exiting = true;
             }
         }
-    }
+    };
+    let code = match result {
+        Ok(status) => exit_code(status),
+        Err(error) => {
+            diagnostic(error);
+            SETUP_ERROR
+        }
+    };
+    Ok((code, peak))
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -355,7 +413,7 @@ mod tests {
         };
         let mut signals = Signals::new().expect("signal watchers");
         let (reports, mut emitted) = tokio::sync::mpsc::unbounded_channel();
-        let wait = wait_for_grant(&mut session, &mut signals, false, move |message| {
+        let wait = wait_for_grant(&mut session, &mut signals, Some(1), move |message| {
             reports.send(message).expect("report reader");
         });
         let daemon = async {
@@ -405,6 +463,13 @@ mod tests {
         })
         .await
         .expect("two heartbeats and a grant");
-        assert!(matches!(result, Ok(WaitResult::Grant { id: 1, nice: 0 })));
+        assert!(matches!(
+            result,
+            Ok(WaitResult::Grant {
+                id: 1,
+                nice: 0,
+                memory_request: Some(1)
+            })
+        ));
     }
 }
