@@ -96,7 +96,10 @@ For INT, TERM and HUP:
 - **Running:** forward the signal to the command's process group, wait, exit with the command's code.
 - **Frozen:** forward the signal, then SIGCONT so it is delivered; the daemon does not freeze a job that
   is exiting.
-- **Second Ctrl-C** while the command exits: SIGKILL to the group.
+- A second INT, TERM or HUP addressed to `maq run` while the command exits sends SIGKILL to the group.
+- When the caller owns the foreground of its controlling TTY, `maq run` gives that foreground
+  to the command's process group while it runs. Keyboard Ctrl-C then reaches the command's
+  group directly through the terminal.
 
 ## 6. Wire protocol
 
