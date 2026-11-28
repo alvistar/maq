@@ -21,10 +21,10 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - `maq run` and `maq status` use a per-user daemon with Grant-based admission by declared memory request. [code]
 - The measurement tick drives the pressure gate and updates reservations from the current footprint. [code]
 - The brake freezes newest and resumes oldest with damping on connected jobs. [code]
+- The cliff selects a queue victim near the compressor or swap limit and retries the command at the head. [code]
 - The release scaffold checks `VERSION` and generates the Apple Silicon archive and Homebrew formula locally. [code]
 
 **Not yet built:**
-- Cliff: thresholds, victim choice, requeue at the head, exit 137. [spec]
 - Restart without a state file, orphans, protocol N and N−1, `maq service`, `config.toml`. [spec]
 - First Homebrew release after `maq run` works and the owner configures tap access. [spec]
 

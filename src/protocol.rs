@@ -23,6 +23,8 @@ pub(crate) enum ClientMessage {
         pgid: i32,
         #[serde(default)]
         control: bool,
+        #[serde(default)]
+        cliff_control: bool,
     },
     GroupReady {
         serial: u64,
@@ -41,7 +43,7 @@ pub(crate) enum ClientMessage {
     Status,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Request {
     pub(crate) mem: Option<u64>,
     pub(crate) enqueued_at: u64,
@@ -49,6 +51,8 @@ pub(crate) struct Request {
     pub(crate) argv: Vec<String>,
     pub(crate) attempt: u32,
     pub(crate) at_head: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_peak: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +69,8 @@ pub(crate) enum State {
 pub(crate) enum GroupAction {
     Freeze,
     Resume,
+    #[serde(skip)]
+    CliffKill,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +91,8 @@ pub(crate) enum DaemonMessage {
     },
     Accepted {
         mem: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_peak: Option<u64>,
     },
     State {
         state: State,
@@ -109,6 +117,11 @@ pub(crate) enum DaemonMessage {
         position: usize,
     },
     ExitAcknowledged,
+    CliffKill {
+        serial: u64,
+        attempt: u32,
+        max_attempts: u32,
+    },
     Finished {
         peak: u64,
     },

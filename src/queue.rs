@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
-use crate::measurement::{JobUsage, Pressure, PressureLevel};
+use crate::measurement::{CliffCounters, JobUsage, Pressure, PressureLevel};
 use crate::protocol::{
     DaemonMessage, GroupAction, HEARTBEAT, JobStatus, Reason, Request, State, timestamp,
 };
@@ -43,15 +43,82 @@ fn elapsed(now: SystemTime, since: SystemTime, interval: Duration) -> bool {
 }
 
 #[derive(Default)]
+struct Cliff {
+    low_swap: Option<LowSwap>,
+    near_at: Option<SystemTime>,
+    last_kill: Option<SystemTime>,
+}
+
+struct LowSwap {
+    since: SystemTime,
+    observed_at: SystemTime,
+    total: u64,
+}
+
+impl Cliff {
+    fn observe(&mut self, now: SystemTime, sample: Option<CliffCounters>, config: &Config) {
+        let Some(sample) = sample else {
+            self.low_swap = None;
+            self.near_at = None;
+            return;
+        };
+        self.low_swap = (sample.swap_free_bytes < config.cliff_stuck_swap_min).then(|| {
+            let since = self
+                .low_swap
+                .as_ref()
+                .filter(|last| {
+                    consecutive(now, last.observed_at, config.tick)
+                        && sample.swap_total_bytes <= last.total
+                })
+                .map_or(now, |last| last.since);
+            LowSwap {
+                since,
+                observed_at: now,
+                total: sample.swap_total_bytes,
+            }
+        });
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "the kernel supplies u32 compressor counts"
+        )]
+        let high = |used: u64, limit: u64| {
+            limit != 0 && used as f64 / limit as f64 >= config.cliff_compressor_ratio
+        };
+        let near = high(sample.segments, sample.segment_limit)
+            || high(sample.compressed_pages, sample.compressed_page_limit)
+            || sample
+                .swap_free_bytes
+                .saturating_add(sample.vm_disk_free_bytes)
+                < config.cliff_swap_disk_min
+            || self.low_swap.as_ref().is_some_and(|low| {
+                now.duration_since(low.since)
+                    .is_ok_and(|age| age > config.cliff_stuck_swap_for)
+            });
+        self.near_at = near.then_some(now);
+    }
+}
+
+#[derive(Default)]
 struct Brake {
     readings: VecDeque<(SystemTime, f64)>,
     observed_since: Option<SystemTime>,
     calm_since: Option<SystemTime>,
     last_freeze: Option<SystemTime>,
     last_resume: Option<SystemTime>,
+}
+
+#[derive(Default)]
+struct Controls {
     rejected: Option<(JobId, GroupAction, SystemTime)>,
     pending: Option<PendingControl>,
     serial: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupControl {
+    None,
+    Brake,
+    Cliff,
 }
 
 impl Brake {
@@ -135,8 +202,9 @@ struct Job {
     waiting: Option<Wait>,
     granted_at: Option<u64>,
     started_order: Option<u64>,
-    owns_group: bool,
+    control: GroupControl,
     exiting: bool,
+    cliff_killed: bool,
     frozen: Option<Frozen>,
     resumed_at: Option<SystemTime>,
     calm: Duration,
@@ -161,6 +229,15 @@ impl Job {
         self.started_order.is_some() && self.frozen.is_none() && !self.exiting
     }
 
+    fn has_group_owner(&self) -> bool {
+        matches!(self.phase, Phase::Running(_)) && self.control != GroupControl::None
+    }
+
+    fn held_by_brake(&self) -> bool {
+        // A cliff victim keeps the frozen reservation until its group has exited.
+        self.frozen.is_some() && !self.cliff_killed
+    }
+
     fn wait_time(&self, now: u64) -> u64 {
         self.granted_at
             .unwrap_or(now)
@@ -176,6 +253,8 @@ pub(crate) struct Queue {
     pressure_gate: PressureGate,
     started_count: u64,
     brake: Brake,
+    cliff: Cliff,
+    controls: Controls,
 }
 
 impl Queue {
@@ -188,6 +267,8 @@ impl Queue {
             pressure_gate: PressureGate::Unmeasured,
             started_count: 0,
             brake: Brake::default(),
+            cliff: Cliff::default(),
+            controls: Controls::default(),
         }
     }
 
@@ -198,39 +279,69 @@ impl Queue {
         reply: Replies,
         now: SystemTime,
     ) {
-        request.enqueued_at = request.enqueued_at.min(timestamp(now));
-        let memory_request = request.mem.unwrap_or(self.config.default_request);
-        if !self.jobs.contains_key(&id)
-            && reply
-                .try_send(DaemonMessage::Accepted {
-                    mem: memory_request,
-                })
-                .is_ok()
+        let (memory_request, previous_peak) =
+            match (self.jobs.get(&id), request.previous_peak.take()) {
+                (None, None) => (request.mem.unwrap_or(self.config.default_request), None),
+                (Some(job), Some(peak))
+                    if matches!(job.phase, Phase::Running(_))
+                        && job.cliff_killed
+                        && request.at_head
+                        && request.attempt <= self.config.max_attempts
+                        && job.request.attempt.checked_add(1) == Some(request.attempt) =>
+                {
+                    (job.memory_request, Some(job.peak.max(peak)))
+                }
+                (_, Some(_)) => {
+                    let _ = reply.try_send(DaemonMessage::Refused {
+                        message: String::from("invalid cliff retry request"),
+                    });
+                    return;
+                }
+                (Some(_), None) => return,
+            };
+        if reply
+            .try_send(DaemonMessage::Accepted {
+                mem: memory_request,
+                previous_peak,
+            })
+            .is_err()
         {
-            self.jobs.insert(
-                id,
-                Job {
-                    request,
-                    memory_request,
-                    phase: Phase::Waiting,
-                    reply,
-                    waiting: None,
-                    granted_at: None,
-                    started_order: None,
-                    owns_group: false,
-                    exiting: false,
-                    frozen: None,
-                    resumed_at: None,
-                    calm: self.config.gate_open_calm,
-                    usage: None,
-                    peak: 0,
-                    measurement_failed: false,
-                },
-            );
+            return;
         }
+        if let Some(previous) = self.jobs.remove(&id) {
+            // Complete and requeue in one owner turn, before another job can take
+            // the released reservation. The same command keeps its enqueue time.
+            let attempt = request.attempt;
+            request = previous.request;
+            request.attempt = attempt;
+            request.at_head = true;
+        } else {
+            request.enqueued_at = request.enqueued_at.min(timestamp(now));
+        }
+        self.jobs.insert(
+            id,
+            Job {
+                request,
+                memory_request,
+                phase: Phase::Waiting,
+                reply,
+                waiting: None,
+                granted_at: None,
+                started_order: None,
+                control: GroupControl::None,
+                exiting: false,
+                cliff_killed: false,
+                frozen: None,
+                resumed_at: None,
+                calm: self.config.gate_open_calm,
+                usage: None,
+                peak: 0,
+                measurement_failed: false,
+            },
+        );
     }
 
-    pub(crate) fn started(&mut self, id: JobId, pgid: i32, control: bool) {
+    pub(crate) fn started(&mut self, id: JobId, pgid: i32, control: GroupControl) {
         if pgid > 1
             && let Some(order) = self.started_count.checked_add(1)
             && let Some(job) = self.jobs.get_mut(&id)
@@ -238,7 +349,7 @@ impl Queue {
         {
             self.started_count = order;
             job.started_order = Some(order);
-            job.owns_group = control;
+            job.control = control;
             job.phase = Phase::Running(pgid);
         }
     }
@@ -264,7 +375,7 @@ impl Queue {
             match job.phase {
                 Phase::Running(pgid) => {
                     job.phase = Phase::Orphan(pgid);
-                    job.owns_group = false;
+                    job.control = GroupControl::None;
                 }
                 Phase::Waiting | Phase::Granted => {
                     self.jobs.remove(&id);
@@ -293,9 +404,13 @@ impl Queue {
     }
 
     pub(crate) fn oldest_running_job(&self) -> Option<JobId> {
+        self.oldest_running_job_matching(|_| true)
+    }
+
+    fn oldest_running_job_matching(&self, matches: impl Fn(&Job) -> bool) -> Option<JobId> {
         self.jobs
             .iter()
-            .filter(|(_, job)| job.running())
+            .filter(|(_, job)| job.running() && matches(job))
             .min_by_key(|(_, job)| job.started_order)
             .map(|(&id, _)| id)
     }
@@ -304,8 +419,25 @@ impl Queue {
         let oldest = self.oldest_running_job()?;
         self.jobs
             .iter()
-            .filter(|(id, job)| **id != oldest && job.running() && job.owns_group)
+            .filter(|(id, job)| {
+                **id != oldest && job.running() && job.control != GroupControl::None
+            })
             .max_by_key(|(_, job)| job.started_order)
+            .map(|(&id, _)| id)
+    }
+
+    fn cliff_target(&self) -> Option<JobId> {
+        let oldest = self.oldest_running_job_matching(Job::has_group_owner);
+        self.jobs
+            .iter()
+            .filter(|(id, job)| {
+                job.has_group_owner()
+                    && job.control == GroupControl::Cliff
+                    && !job.exiting
+                    && (1..=self.config.max_attempts).contains(&job.request.attempt)
+                    && (job.frozen.is_some() || (job.running() && Some(**id) != oldest))
+            })
+            .max_by_key(|(_, job)| (job.frozen.is_some(), job.started_order))
             .map(|(&id, _)| id)
     }
 
@@ -313,7 +445,7 @@ impl Queue {
         let (id, job, frozen) = self
             .jobs
             .iter()
-            .filter(|(_, job)| job.owns_group && !job.exiting)
+            .filter(|(_, job)| job.control != GroupControl::None && !job.exiting)
             .filter_map(|(&id, job)| job.frozen.map(|frozen| (id, job, frozen)))
             .min_by_key(|(_, job, _)| job.started_order)?;
         if emergency {
@@ -331,6 +463,18 @@ impl Queue {
     }
 
     fn desired_control(&self, now: SystemTime) -> Option<(JobId, GroupAction)> {
+        if self
+            .cliff
+            .near_at
+            .is_some_and(|at| consecutive(now, at, self.config.tick))
+            && self
+                .cliff
+                .last_kill
+                .is_none_or(|at| elapsed(now, at, self.config.cliff_kill_interval))
+            && let Some(id) = self.cliff_target()
+        {
+            return Some((id, GroupAction::CliffKill));
+        }
         if self.oldest_running_job().is_none() {
             return self
                 .resume_target(now, true)
@@ -353,16 +497,16 @@ impl Queue {
             .map(|id| (id, GroupAction::Resume))
     }
 
-    pub(crate) fn advance_brake(&mut self, now: SystemTime) {
+    pub(crate) fn advance_control(&mut self, now: SystemTime) {
         if self
-            .brake
+            .controls
             .pending
             .is_some_and(|pending| matches!(pending.stage, ControlStage::Authorized { .. }))
         {
             return;
         }
         let desired = self.desired_control(now);
-        if let Some(pending) = self.brake.pending {
+        if let Some(pending) = self.controls.pending {
             let ControlStage::Preparing { since, ready } = pending.stage else {
                 return;
             };
@@ -375,11 +519,11 @@ impl Queue {
                 return;
             }
             // A prepare frame never signals. Late readiness for it is harmless.
-            self.brake.pending = None;
+            self.controls.pending = None;
         }
         if let Some((id, action)) = desired
             && !self
-                .brake
+                .controls
                 .rejected
                 .is_some_and(|(rejected_id, rejected_action, at)| {
                     id == rejected_id
@@ -395,14 +539,14 @@ impl Queue {
         let Some(job) = self
             .jobs
             .get(&id)
-            .filter(|job| job.owns_group && !job.exiting)
+            .filter(|job| job.control != GroupControl::None && !job.exiting)
         else {
             return;
         };
-        if self.brake.pending.is_some() {
+        if self.controls.pending.is_some() {
             return;
         }
-        let Some(serial) = self.brake.serial.checked_add(1) else {
+        let Some(serial) = self.controls.serial.checked_add(1) else {
             return;
         };
         if job
@@ -410,8 +554,8 @@ impl Queue {
             .try_send(DaemonMessage::PrepareGroup { serial })
             .is_ok()
         {
-            self.brake.serial = serial;
-            self.brake.pending = Some(PendingControl {
+            self.controls.serial = serial;
+            self.controls.pending = Some(PendingControl {
                 id,
                 serial,
                 action,
@@ -424,7 +568,7 @@ impl Queue {
     }
 
     pub(crate) fn group_ready(&mut self, id: JobId, serial: u64) {
-        if let Some(pending) = &mut self.brake.pending
+        if let Some(pending) = &mut self.controls.pending
             && pending.id == id
             && pending.serial == serial
             && let ControlStage::Preparing { ready, .. } = &mut pending.stage
@@ -435,18 +579,23 @@ impl Queue {
 
     fn authorize_control(&mut self, mut pending: PendingControl) {
         let job = &self.jobs[&pending.id];
-        if job
-            .reply
-            .try_send(DaemonMessage::ControlGroup {
+        let message = if pending.action == GroupAction::CliffKill {
+            DaemonMessage::CliffKill {
+                serial: pending.serial,
+                attempt: job.request.attempt,
+                max_attempts: self.config.max_attempts,
+            }
+        } else {
+            DaemonMessage::ControlGroup {
                 serial: pending.serial,
                 action: pending.action,
-            })
-            .is_ok()
-        {
+            }
+        };
+        if job.reply.try_send(message).is_ok() {
             pending.stage = ControlStage::Authorized {
                 reservation: job.reservation(),
             };
-            self.brake.pending = Some(pending);
+            self.controls.pending = Some(pending);
         }
     }
 
@@ -458,7 +607,7 @@ impl Queue {
         now: SystemTime,
     ) {
         let Some(control) = self
-            .brake
+            .controls
             .pending
             .filter(|pending| pending.id == id && pending.serial == serial)
         else {
@@ -467,17 +616,20 @@ impl Queue {
         let ControlStage::Authorized { reservation } = control.stage else {
             return;
         };
-        self.brake.pending = None;
+        self.controls.pending = None;
+        if control.action == GroupAction::CliffKill {
+            self.cliff.last_kill = Some(now);
+        }
         if applied {
             self.record_control(control, reservation, now);
         } else {
             // A signal denied by the kernel must not create a busy read/send loop.
-            self.brake.rejected = Some((id, control.action, now));
+            self.controls.rejected = Some((id, control.action, now));
         }
     }
 
     fn abandon_control(&mut self, id: JobId, now: SystemTime, disconnected: bool) {
-        let Some(control) = self.brake.pending.take_if(|pending| pending.id == id) else {
+        let Some(control) = self.controls.pending.take_if(|pending| pending.id == id) else {
             return;
         };
         let ControlStage::Authorized { reservation } = control.stage else {
@@ -489,6 +641,7 @@ impl Queue {
             GroupAction::Freeze if disconnected => self.record_control(control, reservation, now),
             GroupAction::Freeze => self.brake.last_freeze = Some(now),
             GroupAction::Resume => self.brake.last_resume = Some(now),
+            GroupAction::CliffKill => self.cliff.last_kill = Some(now),
         }
     }
 
@@ -519,12 +672,16 @@ impl Queue {
                 job.frozen = None;
                 job.resumed_at = Some(now);
             }
+            GroupAction::CliffKill => {
+                job.exiting = true;
+                job.cliff_killed = true;
+            }
         }
     }
 
     pub(crate) fn report_frozen(&mut self, now: SystemTime) {
         if !self.jobs.values().any(|job| {
-            job.owns_group
+            job.control != GroupControl::None
                 && job
                     .frozen
                     .is_some_and(|frozen| elapsed(now, frozen.reported_at, HEARTBEAT))
@@ -534,7 +691,7 @@ impl Queue {
         let mut frozen_jobs: Vec<_> = self
             .jobs
             .values_mut()
-            .filter(|job| job.owns_group && !job.exiting)
+            .filter(|job| job.control != GroupControl::None && !job.exiting)
             .filter_map(|job| Some((job.started_order, &job.reply, job.frozen.as_mut()?)))
             .collect();
         frozen_jobs.sort_unstable_by_key(|(order, ..)| *order);
@@ -600,6 +757,14 @@ impl Queue {
         self.brake.observe(now, sample, &self.config);
     }
 
+    pub(crate) fn observe_cliff(&mut self, now: SystemTime, sample: Option<CliffCounters>) {
+        self.cliff.observe(now, sample, &self.config);
+    }
+
+    pub(crate) fn cliff_has_no_victim(&self) -> bool {
+        self.cliff.near_at.is_some() && self.cliff_target().is_none()
+    }
+
     pub(crate) fn jobs_to_measure(&self) -> Vec<(JobId, i32)> {
         self.jobs
             .iter()
@@ -616,7 +781,7 @@ impl Queue {
             if let Some(usage) = usage {
                 job.peak = job.peak.max(usage.footprint);
                 job.usage = Some(usage);
-                if let Some(pending) = self.brake.pending.as_mut()
+                if let Some(pending) = self.controls.pending.as_mut()
                     && pending.id == id
                     && pending.action == GroupAction::Freeze
                     && let ControlStage::Authorized { reservation } = &mut pending.stage
@@ -639,11 +804,14 @@ impl Queue {
             .try_fold(self.budget, u64::checked_sub);
         let blocked = if !matches!(self.pressure_gate, PressureGate::Open) {
             Some(Reason::Pressure)
-        } else if self.brake.pending.is_some()
+        } else if self
+            .controls
+            .pending
+            .is_some_and(|pending| pending.action != GroupAction::CliffKill)
             || self
                 .jobs
                 .values()
-                .any(|job| job.owns_group && job.frozen.is_some())
+                .any(|job| job.control != GroupControl::None && job.held_by_brake())
         {
             Some(Reason::Brake)
         } else if self.jobs.values().any(|job| job.measurement_failed) {
@@ -735,7 +903,7 @@ impl Queue {
                     id,
                     state: match job.phase {
                         Phase::Waiting | Phase::Granted => State::Waiting,
-                        Phase::Running(_) if job.frozen.is_some() => State::Frozen,
+                        Phase::Running(_) if job.held_by_brake() => State::Frozen,
                         Phase::Running(_) => State::Running,
                         Phase::Orphan(_) => State::Orphan,
                     },
@@ -773,6 +941,16 @@ mod tests {
         bytes: u64,
         now: SystemTime,
     ) -> mpsc::Receiver<DaemonMessage> {
+        request_attempt(queue, id, bytes, now, 1)
+    }
+
+    fn request_attempt(
+        queue: &mut Queue,
+        id: JobId,
+        bytes: u64,
+        now: SystemTime,
+        attempt: u32,
+    ) -> mpsc::Receiver<DaemonMessage> {
         let (reply, mut messages) = mpsc::channel(8);
         queue.request(
             id,
@@ -781,13 +959,16 @@ mod tests {
                 enqueued_at: timestamp(now),
                 cwd: String::new(),
                 argv: vec![String::from("/usr/bin/true")],
-                attempt: 1,
+                attempt,
                 at_head: false,
+                previous_peak: None,
             },
             reply,
             now,
         );
-        assert!(matches!(messages.try_recv(), Ok(DaemonMessage::Accepted { mem }) if mem == bytes));
+        assert!(
+            matches!(messages.try_recv(), Ok(DaemonMessage::Accepted { mem, previous_peak: None }) if mem == bytes)
+        );
         messages
     }
 
@@ -806,14 +987,14 @@ mod tests {
         for client in &mut clients {
             assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
         }
-        queue.started(3, 103, true);
-        queue.started(1, 101, true);
-        queue.started(2, 102, true);
+        queue.started(3, 103, GroupControl::Brake);
+        queue.started(1, 101, GroupControl::Brake);
+        queue.started(2, 102, GroupControl::Brake);
         // Job 4 has a grant but has not started a group.
         for seconds in 0..=45 {
             let now = start + Duration::from_secs(seconds);
             queue.observe_pressure(now, Some(pressure(99, PressureLevel::Warning)));
-            queue.advance_brake(now);
+            queue.advance_control(now);
             for (index, client) in clients.iter_mut().enumerate() {
                 let expected = matches!((seconds, index), (5, 1) | (25, 0));
                 if expected {
@@ -831,10 +1012,293 @@ mod tests {
         assert_eq!(queue.oldest_running_job(), Some(3));
     }
 
+    fn near_cliff() -> CliffCounters {
+        CliffCounters {
+            segments: 90,
+            segment_limit: 100,
+            compressed_pages: 5,
+            compressed_page_limit: 100,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            swap_free_bytes: 0,
+            vm_disk_free_bytes: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn cliff_protects_the_oldest_owned_runner_and_skips_recorded_orphans() {
+        let now = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 100);
+        queue.observe_pressure(now, Some(pressure(130, PressureLevel::Normal)));
+        let mut clients = [1, 2, 3, 4].map(|id| request(&mut queue, id, 1, now));
+        queue.admit(now);
+        for (id, client) in (1..=4).zip(&mut clients) {
+            assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
+            queue.started(
+                id,
+                100 + i32::try_from(id).expect("fixture group"),
+                GroupControl::Cliff,
+            );
+        }
+        queue.disconnected(1, now);
+        queue.disconnected(4, now);
+        queue.observe_cliff(now, Some(near_cliff()));
+        queue.advance_control(now);
+        let serial = prepared(&mut clients[2]);
+        queue.group_ready(3, serial);
+        queue.advance_control(now);
+        assert!(matches!(
+            clients[2].try_recv(),
+            Ok(DaemonMessage::CliffKill { .. })
+        ));
+        queue.group_controlled(3, serial, true, now);
+        queue.done(3, 0, now);
+        let next = now + Duration::from_secs(10);
+        queue.observe_cliff(next, Some(near_cliff()));
+        queue.advance_control(next);
+        assert!(
+            queue.cliff_has_no_victim(),
+            "only the oldest owned runner remains"
+        );
+        for client in &mut clients {
+            assert!(client.try_recv().is_err());
+        }
+        for job in queue
+            .status(next)
+            .iter()
+            .filter(|job| job.id == 1 || job.id == 4)
+        {
+            assert_eq!(job.state, State::Orphan);
+            assert_eq!(job.reservation, 1);
+        }
+        let measured = queue.jobs_to_measure();
+        assert!(measured.contains(&(1, 101)) && measured.contains(&(4, 104)));
+    }
+
+    #[test]
+    fn cliff_skips_legacy_detached_unstarted_exiting_and_out_of_range_jobs() {
+        let now = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 100);
+        queue.observe_pressure(now, Some(pressure(130, PressureLevel::Normal)));
+        let mut clients: Vec<_> = [
+            (1, 1, GroupControl::Cliff), // oldest running
+            (2, 1, GroupControl::Brake),
+            (3, 1, GroupControl::None),
+            (4, 1, GroupControl::Cliff), // disconnected below
+            (5, 1, GroupControl::Cliff), // exiting below
+            (6, 1, GroupControl::Cliff), // granted but not started
+            (7, 0, GroupControl::Cliff),
+            (8, 3, GroupControl::Cliff),
+        ]
+        .into_iter()
+        .map(|(id, attempt, control)| {
+            (
+                id,
+                control,
+                request_attempt(&mut queue, id, 1, now, attempt),
+            )
+        })
+        .collect();
+        queue.admit(now);
+        for (id, control, client) in &mut clients {
+            assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
+            if *id != 6 {
+                queue.started(
+                    *id,
+                    100 + i32::try_from(*id).expect("fixture group"),
+                    *control,
+                );
+            }
+        }
+        queue.disconnected(4, now);
+        queue.exiting(5);
+        assert!(matches!(
+            clients[4].2.try_recv(),
+            Ok(DaemonMessage::ExitAcknowledged)
+        ));
+
+        queue.observe_cliff(now, Some(near_cliff()));
+        queue.advance_control(now);
+        assert!(queue.cliff_has_no_victim());
+        for (id, _, client) in &mut clients {
+            assert!(
+                client.try_recv().is_err(),
+                "ineligible job {id} received cliff control"
+            );
+        }
+    }
+
+    #[test]
+    fn cliff_prefers_newest_frozen_then_newest_running_and_spaces_kills() {
+        let start = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 100);
+        queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
+        let mut middle = request(&mut queue, 1, 1, start);
+        let mut newest = request(&mut queue, 2, 1, start);
+        let mut oldest = request(&mut queue, 3, 1, start);
+        let mut runner = request_attempt(&mut queue, 4, 1, start, 2);
+        queue.admit(start);
+        for client in [&mut middle, &mut newest, &mut oldest, &mut runner] {
+            assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
+        }
+        for (id, pgid) in [(3, 103), (4, 104), (1, 101), (2, 102)] {
+            queue.started(id, pgid, GroupControl::Cliff);
+        }
+
+        for second in 0..=25 {
+            let at = sample(&mut queue, second, 99);
+            let (id, client) = match second {
+                5 => (2, &mut newest),
+                25 => (1, &mut middle),
+                _ => continue,
+            };
+            let serial = control(&mut queue, id, client, GroupAction::Freeze, at);
+            queue.group_controlled(id, serial, true, at);
+        }
+
+        let near = near_cliff();
+        let stale_at = start + Duration::from_secs(26);
+        queue.observe_cliff(stale_at, Some(near));
+        queue.advance_control(stale_at);
+        let stale = prepared(&mut newest);
+        // A failed read between prepare and readiness invalidates the authorization.
+        queue.observe_cliff(stale_at, None);
+        queue.group_ready(2, stale);
+        queue.advance_control(stale_at);
+        assert!(newest.try_recv().is_err());
+
+        let mut at = stale_at;
+        for (id, client, attempt) in [
+            (2, &mut newest, 1),
+            (1, &mut middle, 1),
+            (4, &mut runner, 2),
+        ] {
+            queue.observe_cliff(at, Some(near));
+            queue.advance_control(at);
+            let serial = prepared(client);
+            assert_ne!(serial, stale);
+            queue.group_ready(id, serial);
+            queue.advance_control(at);
+            assert!(matches!(
+                client.try_recv(),
+                Ok(DaemonMessage::CliffKill { serial: s, attempt: a, max_attempts: 2 })
+                    if s == serial && a == attempt
+            ));
+            let applied = at + Duration::from_secs(1);
+            queue.group_controlled(id, serial, true, applied);
+            let jobs = queue.status(applied);
+            let draining = jobs
+                .iter()
+                .find(|job| job.id == id)
+                .expect("draining victim");
+            assert_eq!(draining.state, State::Running);
+            assert_eq!(draining.reservation, 1);
+            queue.done(id, 0, applied);
+            // A late duplicate acknowledgement cannot restart the cooldown.
+            queue.group_controlled(id, serial, true, applied + Duration::from_secs(5));
+            for second in 1..10 {
+                let next = applied + Duration::from_secs(second);
+                queue.observe_cliff(next, Some(near));
+                queue.advance_control(next);
+                assert!(oldest.try_recv().is_err());
+            }
+            at = applied + Duration::from_secs(10);
+        }
+        queue.observe_cliff(at, Some(near));
+        assert!(queue.cliff_has_no_victim(), "only the oldest remains");
+        queue.advance_control(at);
+        assert!(oldest.try_recv().is_err());
+    }
+
+    #[test]
+    fn cliff_retry_gets_the_released_reservation_before_an_ordinary_waiter() {
+        let now = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 4);
+        queue.observe_pressure(now, Some(pressure(130, PressureLevel::Normal)));
+        let mut oldest = request(&mut queue, 1, 1, now);
+        let (replies, mut victim) = mpsc::channel(8);
+        let mut retry = Request {
+            mem: Some(1),
+            enqueued_at: timestamp(now),
+            cwd: String::new(),
+            argv: vec![String::from("/usr/bin/true")],
+            attempt: 1,
+            at_head: false,
+            previous_peak: None,
+        };
+        queue.request(2, retry.clone(), replies.clone(), now);
+        assert!(matches!(
+            victim.try_recv(),
+            Ok(DaemonMessage::Accepted { .. })
+        ));
+        let mut waiter = request(&mut queue, 3, 1, now);
+        queue.admit(now);
+        for client in [&mut oldest, &mut victim] {
+            assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
+        }
+        assert!(matches!(
+            waiter.try_recv(),
+            Ok(DaemonMessage::State {
+                reason: Reason::Memory,
+                ..
+            })
+        ));
+        queue.started(1, 101, GroupControl::Cliff);
+        queue.started(2, 102, GroupControl::Cliff);
+        let at = now + Duration::from_secs(1);
+        queue.observe_cliff(at, Some(near_cliff()));
+        queue.advance_control(at);
+        let serial = prepared(&mut victim);
+        queue.group_ready(2, serial);
+        queue.advance_control(at);
+        assert!(matches!(
+            victim.try_recv(),
+            Ok(DaemonMessage::CliffKill { .. })
+        ));
+        queue.admit(at);
+        let waiting = waiter.try_recv();
+        queue.group_controlled(2, serial, true, at);
+        retry.attempt = 2;
+        retry.at_head = true;
+        retry.previous_peak = Some(1);
+        queue.request(2, retry.clone(), replies.clone(), at);
+        queue.admit(at);
+        assert!(
+            waiting.is_err(),
+            "the cliff changed the wait reason: {waiting:?}"
+        );
+        assert!(
+            waiter.try_recv().is_err(),
+            "ordinary waiter bypassed the retry"
+        );
+        assert!(matches!(
+            victim.try_recv(),
+            Ok(DaemonMessage::Accepted {
+                previous_peak: Some(1),
+                ..
+            })
+        ));
+        assert!(matches!(victim.try_recv(), Ok(DaemonMessage::Grant { .. })));
+        queue.request(2, retry, replies, at);
+        assert!(matches!(
+            victim.try_recv(),
+            Ok(DaemonMessage::Refused { .. })
+        ));
+        assert_eq!(
+            queue
+                .status(at)
+                .iter()
+                .find(|job| job.id == 2)
+                .expect("retry")
+                .attempt,
+            2
+        );
+    }
+
     fn sample(queue: &mut Queue, seconds: u64, ratio: u64) -> SystemTime {
         let now = UNIX_EPOCH + Duration::from_secs(seconds + 1);
         queue.observe_pressure(now, Some(pressure(ratio, PressureLevel::Warning)));
-        queue.advance_brake(now);
+        queue.advance_control(now);
         now
     }
 
@@ -855,7 +1319,7 @@ mod tests {
     ) -> u64 {
         let prepared = prepared(client);
         queue.group_ready(id, prepared);
-        queue.advance_brake(now);
+        queue.advance_control(now);
         let DaemonMessage::ControlGroup { serial, action } =
             client.try_recv().expect("brake action")
         else {
@@ -876,7 +1340,11 @@ mod tests {
         queue.admit(now);
         for (id, client) in [(1, &mut oldest), (2, &mut middle), (3, &mut newest)] {
             assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
-            queue.started(id, 100 + i32::try_from(id).expect("fixture group"), true);
+            queue.started(
+                id,
+                100 + i32::try_from(id).expect("fixture group"),
+                GroupControl::Brake,
+            );
         }
         queue.exiting(3);
         assert!(matches!(
@@ -903,7 +1371,11 @@ mod tests {
         queue.admit(now);
         for (id, client) in [(1, &mut oldest), (2, &mut middle), (3, &mut newest)] {
             assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
-            queue.started(id, 100 + i32::try_from(id).expect("fixture group"), true);
+            queue.started(
+                id,
+                100 + i32::try_from(id).expect("fixture group"),
+                GroupControl::Brake,
+            );
         }
         queue.record_usage(
             3,
@@ -999,8 +1471,8 @@ mod tests {
         queue.admit(now);
         assert!(matches!(oldest.try_recv(), Ok(DaemonMessage::Grant { .. })));
         assert!(matches!(newest.try_recv(), Ok(DaemonMessage::Grant { .. })));
-        queue.started(1, 101, true);
-        queue.started(2, 102, true);
+        queue.started(1, 101, GroupControl::Brake);
+        queue.started(2, 102, GroupControl::Brake);
 
         let mut seconds = 0;
         for (running, calm) in [
@@ -1048,9 +1520,9 @@ mod tests {
         assert!(matches!(oldest.try_recv(), Ok(DaemonMessage::Grant { .. })));
         assert!(matches!(newer.try_recv(), Ok(DaemonMessage::Grant { .. })));
         assert!(matches!(newest.try_recv(), Ok(DaemonMessage::Grant { .. })));
-        queue.started(1, 101, true);
-        queue.started(2, 102, true);
-        queue.started(3, 103, true);
+        queue.started(1, 101, GroupControl::Brake);
+        queue.started(2, 102, GroupControl::Brake);
+        queue.started(3, 103, GroupControl::Brake);
         for seconds in 1..=25 {
             let now = sample(&mut queue, seconds, 90);
             let (id, client) = match seconds {
@@ -1063,12 +1535,12 @@ mod tests {
         }
         let now = sample(&mut queue, 26, 90);
         queue.done(1, 0, now);
-        queue.advance_brake(now);
+        queue.advance_control(now);
         let serial = control(&mut queue, 2, &mut newer, GroupAction::Resume, now);
         queue.group_controlled(2, serial, true, now);
         assert!(newest.try_recv().is_err());
         queue.done(2, 0, now);
-        queue.advance_brake(now);
+        queue.advance_control(now);
         let serial = control(&mut queue, 3, &mut newest, GroupAction::Resume, now);
         queue.group_controlled(3, serial, true, now);
         assert_eq!(queue.oldest_running_job(), Some(3));
@@ -1083,8 +1555,8 @@ mod tests {
         queue.admit(now);
         assert!(matches!(older.try_recv(), Ok(DaemonMessage::Grant { .. })));
         assert!(matches!(newer.try_recv(), Ok(DaemonMessage::Grant { .. })));
-        queue.started(1, 101, true);
-        queue.started(2, 102, true);
+        queue.started(1, 101, GroupControl::Brake);
+        queue.started(2, 102, GroupControl::Brake);
         for seconds in 1..=5 {
             sample(&mut queue, seconds, 90);
         }
@@ -1094,14 +1566,14 @@ mod tests {
         let second = prepared(&mut newer);
         assert!(second > first);
         queue.group_ready(2, first);
-        queue.advance_brake(now);
+        queue.advance_control(now);
         assert!(
             newer.try_recv().is_err(),
             "late readiness cannot authorize a retry"
         );
         queue.group_ready(2, second);
         queue.done(1, 0, now);
-        queue.advance_brake(now);
+        queue.advance_control(now);
         assert!(
             newer.try_recv().is_err(),
             "the sole runner cannot be stopped"
@@ -1118,7 +1590,11 @@ mod tests {
         queue.admit(now);
         for (id, client) in [(1, &mut oldest), (2, &mut middle), (3, &mut newest)] {
             assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
-            queue.started(id, 100 + i32::try_from(id).expect("fixture group"), true);
+            queue.started(
+                id,
+                100 + i32::try_from(id).expect("fixture group"),
+                GroupControl::Brake,
+            );
         }
         for seconds in 1..=25 {
             let now = sample(&mut queue, seconds, 90);
@@ -1172,10 +1648,10 @@ mod tests {
         for client in [&mut oldest, &mut owned, &mut legacy, &mut orphan] {
             assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
         }
-        queue.started(1, 101, true);
-        queue.started(2, 102, true);
-        queue.started(3, 103, false);
-        queue.started(4, 104, true);
+        queue.started(1, 101, GroupControl::Brake);
+        queue.started(2, 102, GroupControl::Brake);
+        queue.started(3, 103, GroupControl::None);
+        queue.started(4, 104, GroupControl::Brake);
         queue.disconnected(4, now);
         for seconds in 1..5 {
             sample(&mut queue, seconds, 90);
@@ -1287,7 +1763,7 @@ mod tests {
             granted.try_recv(),
             Ok(DaemonMessage::Grant { .. })
         ));
-        queue.started(1, 123, true);
+        queue.started(1, 123, GroupControl::Brake);
         let mut waiting = request(&mut queue, 3, 4, now);
         let mut zero = request(&mut queue, 4, 0, now);
 
@@ -1365,7 +1841,7 @@ mod tests {
             running.try_recv(),
             Ok(DaemonMessage::Grant { id: 1, .. })
         ));
-        queue.started(1, 100, true);
+        queue.started(1, 100, GroupControl::Brake);
         let mut head = request(&mut queue, 2, 6, start);
 
         let before = start + Duration::from_millis(19);
@@ -1437,7 +1913,7 @@ mod tests {
         let mut job = request(&mut queue, 1, 4, now);
         queue.admit(now);
         assert!(matches!(job.try_recv(), Ok(DaemonMessage::Grant { .. })));
-        queue.started(1, 123, true);
+        queue.started(1, 123, GroupControl::Brake);
         for footprint in [12, 6] {
             queue.record_usage(
                 1,

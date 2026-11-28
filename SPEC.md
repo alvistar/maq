@@ -59,7 +59,8 @@ per command: `--mem 12G -- ./rules.sh -j 3` declares the sum of what the script 
 
 Lists the queue: id, state (`waiting`, `running`, `frozen`, `orphan`), memory request, reservation,
 current footprint, wait time in milliseconds, attempt, cwd, command. A granted job holds its
-reservation while it waits to report `started`. `--json` gives the same fields plus `cpu_seconds`
+reservation while it waits to report `started`. A cliff victim appears as running while its client
+confirms the group has exited. `--json` gives the same fields plus `cpu_seconds`
 (user + system time summed over the job's process group, evidence only). If the most recent read
 failed, the job keeps its last reservation and the current footprint and CPU time are unavailable.
 
@@ -103,6 +104,7 @@ the client uses the command's lifetime peak when available.
 For INT, TERM and HUP:
 
 - **Waiting** (also between attempts): send `cancel`, exit 128+n.
+- While waiting for a cliff victim's group to exit, close the session and exit 128+n.
 - **Running:** forward the signal to the command's process group, wait, exit with the command's code.
 - **Frozen:** forward the signal, then SIGCONT so it is delivered; the daemon does not freeze a job that
   is exiting.
@@ -124,8 +126,8 @@ Client → daemon:
 | type | fields |
 |---|---|
 | `hello` | `v` (integer protocol version) |
-| `request` | `mem` (bytes, or null or absent to use the default), `enqueued_at` (Unix time in milliseconds), `cwd`, `argv`, `attempt`, `at_head` |
-| `started` | `pgid`, `control` (optional, true when the client can signal its own group on instruction) |
+| `request` | `mem` (bytes, or null or absent to use the default), `enqueued_at` (Unix time in milliseconds), `cwd`, `argv`, `attempt`, `at_head`, `previous_peak` (only on a cliff retry) |
+| `started` | `pgid`, optional `control` for brake actions and `cliff_control` for cliff actions |
 | `group_ready` | `serial` |
 | `group_controlled` | `serial`, `applied` |
 | `exiting` | — |
@@ -140,7 +142,7 @@ Daemon → client:
 | type | fields |
 |---|---|
 | `welcome` | `v` |
-| `accepted` | `mem` (the resolved request in bytes) |
+| `accepted` | `mem` (the resolved request in bytes), `previous_peak` (the prior attempt's combined peak on a cliff retry) |
 | `state` | `state`, `reason`, `position`, `need`, `free` (drives the `maq:` lines) |
 | `grant` | `id` (the job id for `MAQ_JOB`), `nice` (the configured priority adjustment) |
 | `finished` | `peak` (the highest sampled group footprint or the peak reported in `done`) |
@@ -151,7 +153,7 @@ Daemon → client:
 | `control_group` | `serial`, `action` (`freeze` or `resume`) |
 | `frozen_heartbeat` | `elapsed` (seconds), `position` (in resume order) |
 | `exit_acknowledged` | — |
-| `cliff_kill` | `attempt` |
+| `cliff_kill` | `serial`, `attempt`, `max_attempts` |
 
 `maq run` answers `prepare_group` without signaling. The daemon processes queued lifecycle events
 and rechecks eligibility before authorizing the action with `control_group`. A prepare expires after
@@ -159,8 +161,14 @@ one tick interval. The client applies a matching authorized action to its own gr
 acknowledging it and prints `frozen` or `resumed` on success. `exit_thawed` confirms that SIGCONT
 released a stopped group for exit.
 
-After `cliff_kill`, `maq run` waits for the group to exit, then sends a new `request` with
-`at_head: true` and `attempt: 2`. After a second `cliff_kill` it exits 137.
+A matching `cliff_kill` authorizes SIGKILL through the same control exchange. A client
+must advertise both capabilities to receive it. After applying the signal, the client
+waits for the process group to exit. If SIGKILL ended the command, it sends a new
+`request` on the same connection. A command that already finished keeps its exit status.
+The retry preserves the original enqueue time and sets `at_head: true` and `attempt: 2`.
+The daemon completes the prior attempt and enqueues the retry before granting any other
+job against the released reservation. When the attempt reaches `max_attempts`, the
+client reports `done` and exits 137 after the kill.
 
 **Versions.** The daemon accepts its own version N and N−1, so clients started before an upgrade can
 re-declare their jobs. Any other version: the client exits 125 with `run maq service install`.
@@ -244,9 +252,13 @@ freeze reservation while the group lives and continues servicing connected jobs.
 - free swap + free disk on `/System/Volumes/VM` < 8 GiB;
 - free swap < 256 MiB for more than 15 s with total swap not growing.
 
-**Victim**, in order: the frozen job that started most recently; else the newest running job, never the
-oldest; else nobody, and the daemon logs that the cliff comes from outside the queue. SIGKILL to the
-victim's process group, `cliff_kill` to its client. At least 10 s before the next kill is considered.
+**Victim**, in order: the newest frozen job, then the newest running job. The oldest running job
+with a live owner stays protected. Eligible victims have a connected owning client that supports
+cliff control and an attempt within the configured limit. Ownerless groups keep their
+reservations and remain measured while they live. With no eligible victim, the daemon logs that
+pressure may come from outside the queue or from ownerless groups. The owning client receives
+`cliff_kill` and delivers SIGKILL to its group.
+At least 10 s before the next kill is considered.
 `proc_setpcontrol` is not used in v1.
 
 ## 12. Config
