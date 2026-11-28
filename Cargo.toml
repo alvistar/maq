@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Memory-aware queue for long commands on one Mac"
 repository = "https://github.com/alvistar/maq"
+license = "MIT"
 publish = false
 
 [dependencies]
