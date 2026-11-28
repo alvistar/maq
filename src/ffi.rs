@@ -26,6 +26,43 @@ fn zero(result: libc::c_int) -> io::Result<()> {
     }
 }
 
+pub(crate) fn lock_file(path: &std::path::Path, blocking: bool) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)?;
+    let flags = if blocking {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_EX | libc::LOCK_NB
+    };
+    loop {
+        // SAFETY: file owns a valid descriptor for the lifetime of the guard.
+        match zero(unsafe { libc::flock(file.as_raw_fd(), flags) }) {
+            Ok(()) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(crate) fn monotonic_epoch() -> io::Result<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: now is valid storage for the machine-wide monotonic clock reading.
+    zero(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &raw mut now) })?;
+    let seconds = u64::try_from(now.tv_sec).map_err(io::Error::other)?;
+    let nanos = u64::try_from(now.tv_nsec).map_err(io::Error::other)?;
+    Ok(seconds.saturating_mul(1_000_000_000).saturating_add(nanos))
+}
+
 pub(crate) fn physical_ram() -> io::Result<u64> {
     // SAFETY: hw.memsize is a uint64_t sysctl.
     let bytes = unsafe { sysctl::<u64>(c"hw.memsize") }?;
@@ -396,6 +433,14 @@ fn set_foreground(tty: RawFd, pgid: i32) -> io::Result<()> {
     }
 }
 
+// The pre-exec trampoline propagates an integer errno to the parent.
+// Keep announcement failures outside the range reported by Darwin exec.
+const START_ANNOUNCEMENT_FAILED: i32 = i32::MAX;
+
+pub(crate) fn start_announcement_failed(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(START_ANNOUNCEMENT_FAILED)
+}
+
 pub(crate) fn prepare_command(
     command: &mut Command,
     foreground: Option<&Foreground>,
@@ -416,6 +461,7 @@ pub(crate) fn prepare_command(
                 set_foreground(tty, pgid)?;
             }
             announce_started(socket, pgid)
+                .map_err(|_| io::Error::from_raw_os_error(START_ANNOUNCEMENT_FAILED))
         });
     }
 }

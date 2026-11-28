@@ -52,7 +52,7 @@ Rules the gate enforces:
 - [rust-for-the-daemon](/decisions/rust-for-the-daemon.md) — maq is written in Rust because libc reaches proc_pid_rusage, sysctlbyname and killpg directly, in one binary with no runtime.
 - [user-launchagent-no-root](/decisions/user-launchagent-no-root.md) — maq runs as a user LaunchAgent with a 0600 socket: freezing and measuring the user's own jobs needs no root.
 - [unix-socket-not-xpc](/decisions/unix-socket-not-xpc.md) — maq run and the daemon talk newline-delimited JSON over a Unix socket; XPC was rejected for thin Rust bindings and hard debugging.
-- [no-state-file-clients-redeclare](/decisions/no-state-file-clients-redeclare.md) — A daemon restart forgets nothing because each maq run reconnects and re-declares its job; maq keeps no state on disk.
+- [no-state-file-clients-redeclare](/decisions/no-state-file-clients-redeclare.md) — Clients restore connected jobs after a daemon restart; maq keeps no queue state on disk.
 - [Keep the caller's controlling terminal](/decisions/caller-terminal-foreground.md) — A foreground job receives the caller's real terminal and keyboard signals directly.
 - [The Homebrew tap advances with stable releases](/decisions/homebrew-tap-advances.md) — A delayed release retry preserves the newest stable formula, and replaying a completed publication verifies what is already there.
 - [Let the owning client signal its process group](/decisions/client-signals-owned-group.md) — The daemon selects a job and the owning client keeps the group leader unreaped through signal delivery.

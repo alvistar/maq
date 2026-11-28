@@ -6,7 +6,8 @@ use tokio::sync::mpsc;
 use crate::config::Config;
 use crate::measurement::{CliffCounters, JobUsage, Pressure, PressureLevel};
 use crate::protocol::{
-    DaemonMessage, GroupAction, HEARTBEAT, JobStatus, Reason, Request, State, timestamp,
+    DaemonMessage, GroupAction, HEARTBEAT, JobStatus, Reason, RecordedOrder, Redeclaration,
+    Request, State, timestamp,
 };
 
 pub(crate) type JobId = u64;
@@ -18,6 +19,7 @@ enum Phase {
     Granted,
     Running(i32),
     Orphan(i32),
+    Lingering(i32),
 }
 
 #[derive(Clone, Copy)]
@@ -197,11 +199,13 @@ struct Wait {
 struct Job {
     request: Request,
     memory_request: u64,
+    declared_at: u64,
+    enqueue_order: RecordedOrder,
     phase: Phase,
     reply: Replies,
     waiting: Option<Wait>,
     granted_at: Option<u64>,
-    started_order: Option<u64>,
+    started_order: Option<RecordedOrder>,
     control: GroupControl,
     exiting: bool,
     cliff_killed: bool,
@@ -211,22 +215,33 @@ struct Job {
     usage: Option<JobUsage>,
     peak: u64,
     measurement_failed: bool,
+    retained_before_measurement: Option<u64>,
 }
 
 impl Job {
     fn reservation(&self) -> u64 {
-        if let Some(frozen) = self.frozen {
-            frozen.reservation
-        } else if self.phase == Phase::Waiting {
-            0
-        } else {
-            self.memory_request
-                .max(self.usage.map_or(0, |usage| usage.footprint))
+        if self.phase == Phase::Waiting {
+            return 0;
         }
+        let current = self.frozen.map_or_else(
+            || {
+                self.memory_request
+                    .max(self.usage.map_or(0, |usage| usage.footprint))
+            },
+            |frozen| frozen.reservation,
+        );
+        current.max(self.retained_before_measurement.unwrap_or_default())
     }
 
     fn running(&self) -> bool {
-        self.started_order.is_some() && self.frozen.is_none() && !self.exiting
+        matches!(self.phase, Phase::Running(_))
+            && self.started_order.is_some()
+            && self.frozen.is_none()
+            && !self.exiting
+    }
+
+    fn waiting_order(&self) -> (bool, u64, RecordedOrder) {
+        (!self.request.at_head, self.declared_at, self.enqueue_order)
     }
 
     fn has_group_owner(&self) -> bool {
@@ -252,6 +267,8 @@ pub(crate) struct Queue {
     last_admission: u64,
     pressure_gate: PressureGate,
     started_count: u64,
+    epoch: u64,
+    recovery_started: Option<SystemTime>,
     brake: Brake,
     cliff: Cliff,
     controls: Controls,
@@ -266,18 +283,31 @@ impl Queue {
             last_admission: 0,
             pressure_gate: PressureGate::Unmeasured,
             started_count: 0,
+            epoch: 0,
+            recovery_started: None,
             brake: Brake::default(),
             cliff: Cliff::default(),
             controls: Controls::default(),
         }
     }
 
-    pub(crate) fn request(
+    pub(crate) fn start_recovery(&mut self, now: SystemTime, epoch: u64) {
+        self.recovery_started = Some(now);
+        self.epoch = epoch;
+    }
+
+    pub(crate) fn request(&mut self, id: JobId, request: Request, reply: Replies, now: SystemTime) {
+        self.register(id, request, reply, now, false, None);
+    }
+
+    fn register(
         &mut self,
         id: JobId,
         mut request: Request,
         reply: Replies,
         now: SystemTime,
+        redeclared: bool,
+        enqueue_order: Option<RecordedOrder>,
     ) {
         let (memory_request, previous_peak) =
             match (self.jobs.get(&id), request.previous_peak.take()) {
@@ -291,6 +321,10 @@ impl Queue {
                 {
                     (job.memory_request, Some(job.peak.max(peak)))
                 }
+                (None, Some(peak)) if redeclared && request.at_head && request.attempt > 1 => (
+                    request.mem.unwrap_or(self.config.default_request),
+                    Some(peak),
+                ),
                 (_, Some(_)) => {
                     let _ = reply.try_send(DaemonMessage::Refused {
                         message: String::from("invalid cliff retry request"),
@@ -299,9 +333,19 @@ impl Queue {
                 }
                 (Some(_), None) => return,
             };
+        let previous = self.jobs.get(&id);
+        let enqueue_order = previous
+            .map(|job| job.enqueue_order)
+            .or(enqueue_order)
+            .unwrap_or(RecordedOrder {
+                epoch: self.epoch,
+                index: id,
+            });
+        let declared_at = previous.map_or(request.enqueued_at, |job| job.declared_at);
         if reply
             .try_send(DaemonMessage::Accepted {
                 mem: memory_request,
+                enqueue_order: Some(enqueue_order),
                 previous_peak,
             })
             .is_err()
@@ -318,11 +362,22 @@ impl Queue {
         } else {
             request.enqueued_at = request.enqueued_at.min(timestamp(now));
         }
+        if redeclared
+            && let Some((&old, _)) = self.jobs.iter().find(|(_, job)| {
+                job.enqueue_order == enqueue_order
+                    && job.request.attempt == request.attempt
+                    && matches!(job.phase, Phase::Waiting | Phase::Granted)
+            })
+        {
+            self.jobs.remove(&old);
+        }
         self.jobs.insert(
             id,
             Job {
                 request,
                 memory_request,
+                declared_at,
+                enqueue_order,
                 phase: Phase::Waiting,
                 reply,
                 waiting: None,
@@ -337,6 +392,7 @@ impl Queue {
                 usage: None,
                 peak: 0,
                 measurement_failed: false,
+                retained_before_measurement: None,
             },
         );
     }
@@ -348,25 +404,129 @@ impl Queue {
             && job.phase == Phase::Granted
         {
             self.started_count = order;
-            job.started_order = Some(order);
+            job.started_order = Some(RecordedOrder {
+                epoch: self.epoch,
+                index: order,
+            });
             job.control = control;
             job.phase = Phase::Running(pgid);
         }
     }
 
-    pub(crate) fn done(&mut self, id: JobId, reported_peak: u64, now: SystemTime) -> u64 {
-        if self
-            .jobs
-            .get(&id)
-            .is_some_and(|job| matches!(job.phase, Phase::Running(_)))
-        {
-            self.abandon_control(id, now, false);
-            return self
-                .jobs
-                .remove(&id)
-                .map_or(reported_peak, |job| job.peak.max(reported_peak));
+    pub(crate) fn start_order(&self, id: JobId) -> Option<RecordedOrder> {
+        self.jobs.get(&id)?.started_order
+    }
+
+    pub(crate) fn redeclare(
+        &mut self,
+        id: JobId,
+        declaration: Redeclaration,
+        reply: Replies,
+        now: SystemTime,
+    ) {
+        let Redeclaration {
+            request,
+            pgid,
+            started_at,
+            start_order,
+            enqueue_order,
+            exiting,
+            cliff_control,
+        } = declaration;
+        let invalid = self.jobs.contains_key(&id)
+            || pgid.is_some_and(|pgid| pgid <= 1)
+            || (pgid.is_none()
+                && (started_at.is_some() || start_order.is_some() || exiting || cliff_control))
+            || [start_order, enqueue_order]
+                .into_iter()
+                .flatten()
+                .any(|order| order.index == 0 || order.epoch > self.epoch);
+        if invalid {
+            let _ = reply.try_send(DaemonMessage::Refused {
+                message: "invalid redeclaration".into(),
+            });
+            return;
         }
-        reported_peak
+        let Some(pgid) = pgid else {
+            self.register(id, request, reply, now, true, enqueue_order);
+            return;
+        };
+        let request_time = request.enqueued_at;
+        let attempt = request.attempt;
+        self.register(id, request, reply, now, true, enqueue_order);
+        if !self.jobs.contains_key(&id) {
+            return;
+        }
+        let previous = self.jobs.iter().find_map(|(&other, job)| {
+            (matches!(job.phase, Phase::Running(group) | Phase::Orphan(group) if group == pgid)
+                && job.request.attempt == attempt
+                && enqueue_order.map_or(job.declared_at == request_time, |order| {
+                    job.enqueue_order == order
+                }))
+            .then_some(other)
+        });
+        let previous = previous.and_then(|other| {
+            self.abandon_control(other, now, true);
+            self.jobs.remove(&other)
+        });
+        if let Some(job) = self.jobs.get_mut(&id) {
+            let started_at = started_at.unwrap_or(request_time).min(timestamp(now));
+            job.phase = Phase::Running(pgid);
+            job.started_order = start_order.filter(|order| order.epoch < self.epoch);
+            job.granted_at = Some(started_at);
+            job.exiting = exiting;
+            // A replacement daemon must measure the restored group before a new grant.
+            job.measurement_failed = true;
+            job.retained_before_measurement = Some(job.memory_request);
+            if let Some(previous) = previous {
+                job.retained_before_measurement = Some(previous.reservation());
+                job.started_order = previous.started_order;
+                job.granted_at = previous.granted_at;
+                job.usage = previous.usage;
+                job.peak = previous.peak;
+                job.resumed_at = previous.resumed_at;
+                job.calm = previous.calm;
+            }
+            // There may have been a crash before the old daemon sent its start order.
+            // Reserve and measure that group, but do not risk choosing it as the oldest.
+            if job.started_order.is_some() {
+                job.control = if cliff_control {
+                    GroupControl::Cliff
+                } else {
+                    GroupControl::Brake
+                };
+            }
+        }
+    }
+
+    pub(crate) fn done(
+        &mut self,
+        id: JobId,
+        reported_peak: u64,
+        now: SystemTime,
+        group_exists: impl FnOnce(i32) -> bool,
+    ) -> u64 {
+        match self.jobs.get(&id).map(|job| job.phase) {
+            Some(Phase::Running(pgid)) => {
+                self.abandon_control(id, now, false);
+                if group_exists(pgid)
+                    && let Some(job) = self.jobs.get_mut(&id)
+                {
+                    job.phase = Phase::Lingering(pgid);
+                    job.control = GroupControl::None;
+                    job.exiting = false;
+                    return job.peak.max(reported_peak);
+                }
+                self.jobs
+                    .remove(&id)
+                    .map_or(reported_peak, |job| job.peak.max(reported_peak))
+            }
+            Some(Phase::Granted) => {
+                self.jobs.remove(&id);
+                reported_peak
+            }
+            _ => reported_peak,
+        }
     }
 
     pub(crate) fn disconnected(&mut self, id: JobId, now: SystemTime) {
@@ -376,11 +536,12 @@ impl Queue {
                 Phase::Running(pgid) => {
                     job.phase = Phase::Orphan(pgid);
                     job.control = GroupControl::None;
+                    job.exiting = false;
                 }
                 Phase::Waiting | Phase::Granted => {
                     self.jobs.remove(&id);
                 }
-                Phase::Orphan(_) => {}
+                Phase::Orphan(_) | Phase::Lingering(_) => {}
             }
         }
     }
@@ -420,7 +581,10 @@ impl Queue {
         self.jobs
             .iter()
             .filter(|(id, job)| {
-                **id != oldest && job.running() && job.control != GroupControl::None
+                **id != oldest
+                    && job.running()
+                    && job.control != GroupControl::None
+                    && job.retained_before_measurement.is_none()
             })
             .max_by_key(|(_, job)| job.started_order)
             .map(|(&id, _)| id)
@@ -711,7 +875,7 @@ impl Queue {
 
     pub(crate) fn reap_orphans(&mut self, exists: impl Fn(i32) -> bool) {
         self.jobs
-            .retain(|_, job| !matches!(job.phase, Phase::Orphan(pgid) if !exists(pgid)));
+            .retain(|_, job| !matches!(job.phase, Phase::Orphan(pgid) | Phase::Lingering(pgid) if !exists(pgid)));
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -769,7 +933,9 @@ impl Queue {
         self.jobs
             .iter()
             .filter_map(|(&id, job)| match job.phase {
-                Phase::Running(pgid) | Phase::Orphan(pgid) => Some((id, pgid)),
+                Phase::Running(pgid) | Phase::Orphan(pgid) | Phase::Lingering(pgid) => {
+                    Some((id, pgid))
+                }
                 Phase::Waiting | Phase::Granted => None,
             })
             .collect()
@@ -779,6 +945,7 @@ impl Queue {
         if let Some(job) = self.jobs.get_mut(&id) {
             job.measurement_failed = usage.is_none();
             if let Some(usage) = usage {
+                job.retained_before_measurement = None;
                 job.peak = job.peak.max(usage.footprint);
                 job.usage = Some(usage);
                 if let Some(pending) = self.controls.pending.as_mut()
@@ -795,6 +962,9 @@ impl Queue {
     }
 
     pub(crate) fn admit(&mut self, now: SystemTime) {
+        let recovering = self
+            .recovery_started
+            .is_some_and(|started| !elapsed(now, started, self.config.restart_wait));
         let now = timestamp(now).max(self.last_admission);
         self.last_admission = now;
         let remaining = self
@@ -802,7 +972,9 @@ impl Queue {
             .values()
             .map(Job::reservation)
             .try_fold(self.budget, u64::checked_sub);
-        let blocked = if !matches!(self.pressure_gate, PressureGate::Open) {
+        let blocked = if recovering {
+            Some(Reason::Restart)
+        } else if !matches!(self.pressure_gate, PressureGate::Open) {
             Some(Reason::Pressure)
         } else if self
             .controls
@@ -827,9 +999,7 @@ impl Queue {
             .iter_mut()
             .filter(|(_, job)| job.phase == Phase::Waiting)
             .collect();
-        ordered.sort_unstable_by_key(|(id, job)| {
-            (!job.request.at_head, job.request.enqueued_at, **id)
-        });
+        ordered.sort_unstable_by_key(|(id, job)| (job.waiting_order(), **id));
 
         let mut waiting = Vec::new();
         let mut head_blocks = false;
@@ -891,8 +1061,7 @@ impl Queue {
         jobs.sort_unstable_by_key(|(id, job)| {
             (
                 matches!(job.phase, Phase::Waiting | Phase::Granted),
-                !job.request.at_head,
-                job.request.enqueued_at,
+                job.waiting_order(),
                 **id,
             )
         });
@@ -906,6 +1075,7 @@ impl Queue {
                         Phase::Running(_) if job.held_by_brake() => State::Frozen,
                         Phase::Running(_) => State::Running,
                         Phase::Orphan(_) => State::Orphan,
+                        Phase::Lingering(_) => State::Lingering,
                     },
                     request: job.memory_request,
                     reservation: job.reservation(),
@@ -957,8 +1127,8 @@ mod tests {
             Request {
                 mem: Some(bytes),
                 enqueued_at: timestamp(now),
-                cwd: String::new(),
-                argv: vec![String::from("/usr/bin/true")],
+                cwd: std::ffi::OsStr::new("/").into(),
+                argv: vec![std::ffi::OsStr::new("/usr/bin/true").into()],
                 attempt,
                 at_head: false,
                 previous_peak: None,
@@ -967,9 +1137,111 @@ mod tests {
             now,
         );
         assert!(
-            matches!(messages.try_recv(), Ok(DaemonMessage::Accepted { mem, previous_peak: None }) if mem == bytes)
+            matches!(messages.try_recv(), Ok(DaemonMessage::Accepted { mem, previous_peak: None, .. }) if mem == bytes)
         );
         messages
+    }
+
+    fn running_declaration(pgid: i32, enqueued_at: u64, index: u64) -> Redeclaration {
+        serde_json::from_value(serde_json::json!({
+            "mem":1,"enqueued_at":enqueued_at,"cwd":"/","argv":["test"],"attempt":1,"at_head":false,
+            "pgid":pgid,"started_at":10,"start_order":{"epoch":1,"index":index}
+        }))
+        .expect("running declaration")
+    }
+
+    #[test]
+    fn same_daemon_reconnect_replaces_a_record_with_a_clamped_enqueue_time() {
+        let mut queue = Queue::new(Config::default(), 100);
+        let now = sample(&mut queue, 0, 130);
+        queue.start_recovery(now, 2);
+        let mut declaration = running_declaration(201, 10000, 1);
+        let (reply, mut responses) = mpsc::channel(8);
+        queue.request(1, declaration.request.clone(), reply, now);
+        assert!(matches!(
+            responses.try_recv(),
+            Ok(DaemonMessage::Accepted { .. })
+        ));
+        queue.admit(now + Duration::from_secs(5));
+        assert!(matches!(
+            responses.try_recv(),
+            Ok(DaemonMessage::Grant { .. })
+        ));
+        queue.started(1, 201, GroupControl::Brake);
+        declaration.start_order = queue.start_order(1);
+        queue.disconnected(1, now);
+        let (reply, _messages) = mpsc::channel(8);
+        queue.redeclare(2, declaration, reply, now);
+        let jobs = queue.status(now);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, State::Running);
+        assert_eq!(jobs[0].reservation, 1);
+    }
+
+    #[test]
+    fn the_brake_waits_for_a_restored_jobs_first_measurement_before_freezing_it() {
+        let config = Config {
+            freeze_avg_window: Duration::from_secs(1),
+            ..Config::default()
+        };
+        let mut queue = Queue::new(config, 100);
+        let now = sample(&mut queue, 0, 90);
+        queue.start_recovery(now, 2);
+        let (first, _oldest) = mpsc::channel(8);
+        let (second, mut newest) = mpsc::channel(8);
+        queue.redeclare(1, running_declaration(201, 0, 1), first, now);
+        queue.redeclare(2, running_declaration(202, 0, 2), second, now);
+        assert!(matches!(
+            newest.try_recv(),
+            Ok(DaemonMessage::Accepted { .. })
+        ));
+        let now = sample(&mut queue, 1, 90);
+        assert!(
+            newest.try_recv().is_err(),
+            "no freeze before the restored reservation is measured"
+        );
+        queue.record_usage(
+            2,
+            Some(JobUsage {
+                footprint: 20,
+                cpu_seconds: 0.0,
+            }),
+        );
+        queue.advance_control(now);
+        assert!(matches!(
+            newest.try_recv(),
+            Ok(DaemonMessage::PrepareGroup { .. })
+        ));
+    }
+
+    #[test]
+    fn a_lingering_or_orphaned_group_cannot_displace_the_oldest_runnable_job() {
+        for disconnected in [false, true] {
+            let mut queue = Queue::new(Config::default(), 100);
+            let now = sample(&mut queue, 0, 130);
+            let mut detached = request(&mut queue, 1, 1, now);
+            let mut owned = request(&mut queue, 2, 1, now);
+            queue.admit(now);
+            assert!(matches!(
+                detached.try_recv(),
+                Ok(DaemonMessage::Grant { .. })
+            ));
+            assert!(matches!(owned.try_recv(), Ok(DaemonMessage::Grant { .. })));
+            queue.started(1, 201, GroupControl::Brake);
+            queue.started(2, 202, GroupControl::Brake);
+            if disconnected {
+                queue.disconnected(1, now);
+            } else {
+                queue.done(1, 0, now, |_| true);
+            }
+            for seconds in 1..=9 {
+                sample(&mut queue, seconds, 90);
+            }
+            assert!(
+                owned.try_recv().is_err(),
+                "the sole owned runner must stay awake"
+            );
+        }
     }
 
     #[test]
@@ -1052,7 +1324,7 @@ mod tests {
             Ok(DaemonMessage::CliffKill { .. })
         ));
         queue.group_controlled(3, serial, true, now);
-        queue.done(3, 0, now);
+        queue.done(3, 0, now, |_| false);
         let next = now + Duration::from_secs(10);
         queue.observe_cliff(next, Some(near_cliff()));
         queue.advance_control(next);
@@ -1193,7 +1465,7 @@ mod tests {
                 .expect("draining victim");
             assert_eq!(draining.state, State::Running);
             assert_eq!(draining.reservation, 1);
-            queue.done(id, 0, applied);
+            queue.done(id, 0, applied, |_| false);
             // A late duplicate acknowledgement cannot restart the cooldown.
             queue.group_controlled(id, serial, true, applied + Duration::from_secs(5));
             for second in 1..10 {
@@ -1220,8 +1492,8 @@ mod tests {
         let mut retry = Request {
             mem: Some(1),
             enqueued_at: timestamp(now),
-            cwd: String::new(),
-            argv: vec![String::from("/usr/bin/true")],
+            cwd: std::ffi::OsStr::new("/").into(),
+            argv: vec![std::ffi::OsStr::new("/usr/bin/true").into()],
             attempt: 1,
             at_head: false,
             previous_peak: None,
@@ -1534,12 +1806,12 @@ mod tests {
             queue.group_controlled(id, serial, true, now);
         }
         let now = sample(&mut queue, 26, 90);
-        queue.done(1, 0, now);
+        queue.done(1, 0, now, |_| false);
         queue.advance_control(now);
         let serial = control(&mut queue, 2, &mut newer, GroupAction::Resume, now);
         queue.group_controlled(2, serial, true, now);
         assert!(newest.try_recv().is_err());
-        queue.done(2, 0, now);
+        queue.done(2, 0, now, |_| false);
         queue.advance_control(now);
         let serial = control(&mut queue, 3, &mut newest, GroupAction::Resume, now);
         queue.group_controlled(3, serial, true, now);
@@ -1572,7 +1844,7 @@ mod tests {
             "late readiness cannot authorize a retry"
         );
         queue.group_ready(2, second);
-        queue.done(1, 0, now);
+        queue.done(1, 0, now, |_| false);
         queue.advance_control(now);
         assert!(
             newer.try_recv().is_err(),
@@ -1885,7 +2157,7 @@ mod tests {
             "passing reopened after a backward clock correction"
         );
 
-        queue.done(1, 0, limit);
+        queue.done(1, 0, limit, |_| false);
         queue.admit(limit);
         assert!(matches!(
             head.try_recv(),
@@ -1924,7 +2196,7 @@ mod tests {
             );
         }
         assert_eq!(queue.status(now)[0].reservation, 6);
-        assert_eq!(queue.done(1, 8, now), 12);
+        assert_eq!(queue.done(1, 8, now, |_| false), 12);
         assert!(queue.status(now).is_empty());
     }
 }

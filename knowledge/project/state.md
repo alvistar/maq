@@ -18,6 +18,7 @@ stale_after: 2027-02-28
 The bracket on each line says how far the claim reaches: [spec] decided and written in `SPEC.md`, [code] built and tested, [release] in a Homebrew release. The evidence is in [state-evidence](/project/state-evidence.md), under the same item in the same order.
 
 **Working:**
+- The user daemon recovers connected jobs after restart, retains ownerless reservations, negotiates N and N−1, and loads startup config. Service install and uninstall are exercised with an isolated HOME. [code]
 - `maq run` and `maq status` use a per-user daemon with Grant-based admission by declared memory request. [code]
 - The measurement tick drives the pressure gate and updates reservations from the current footprint. [code]
 - The brake freezes newest and resumes oldest with damping on connected jobs. [code]
@@ -25,7 +26,6 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - The release scaffold checks `VERSION` and generates the Apple Silicon archive and Homebrew formula locally. [code]
 
 **Not yet built:**
-- Restart without a state file, orphans, protocol N and N−1, `maq service`, `config.toml`. [spec]
 - First Homebrew release after `maq run` works and the owner configures tap access. [spec]
 
 **Known issues:**
