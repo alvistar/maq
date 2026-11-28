@@ -23,7 +23,8 @@ Memory budget, Pressure gate, Brake, Cliff, Orphan).
 
 1. It grants no job while the pressure gate is closed.
 2. It grants no job whose memory request does not fit the free part of the memory budget.
-3. It never freezes or kills a process started outside the queue, and never the oldest running job.
+3. It freezes and kills only queue jobs. It protects the oldest running job when it authorizes a
+   freeze (§10) or selects a cliff victim (§11).
 4. It kills a job only at the cliff, at most twice per command.
 
 Admission is decided when the daemon issues the Grant. The caller can spawn the command after the
@@ -86,10 +87,11 @@ The daemon itself, run by launchd as the user (never root).
 A clash with the command's own codes is accepted; every maq line on stderr starts with `maq:`.
 
 **stderr lines.** One line at each state change with its reason: waiting for memory
-(`maq: waiting for memory: need 6G, 2G free in budget`), waiting for the pressure gate, waiting behind
-the head, or waiting for job measurements after a read fails; granted; frozen; resumed; killed at the
-cliff; requeued. While waiting or frozen, one heartbeat
-every 60 s (elapsed time, position). Nothing while running normally. At the end, when it applies:
+(`maq: waiting for memory: need 6G, 2G free in budget`), waiting for the pressure gate, waiting for
+the brake, waiting behind the head, or waiting for job measurements after a read fails; granted;
+frozen; resumed; killed at the cliff; requeued. While waiting or frozen, one heartbeat
+every 60 s (elapsed time, position). Nothing while running normally. If stderr is backed up,
+brake control continues and the next available notice reports skipped lines. At the end, when it applies:
 `maq: peak X > request Y`. The reported peak is the highest sampled process-group footprint or
 the command's kernel-recorded lifetime footprint peak, whichever is greater. The warning is best
 effort if the daemon is paused or otherwise misses the client's completion deadline. In that case
@@ -104,6 +106,9 @@ For INT, TERM and HUP:
 - **Running:** forward the signal to the command's process group, wait, exit with the command's code.
 - **Frozen:** forward the signal, then SIGCONT so it is delivered; the daemon does not freeze a job that
   is exiting.
+- Before forwarding the first signal, `maq run` declines further brake actions and asks the
+  daemon to mark the job as exiting. It forwards after acknowledgement. If the session fails
+  or the acknowledgement times out, the client closes the control path and forwards locally.
 - A second INT, TERM or HUP addressed to `maq run` while the command exits sends SIGKILL to the group.
 - When the caller owns the foreground of its controlling TTY, `maq run` gives that foreground
   to the command's process group while it runs. Keyboard Ctrl-C then reaches the command's
@@ -120,7 +125,11 @@ Client → daemon:
 |---|---|
 | `hello` | `v` (integer protocol version) |
 | `request` | `mem` (bytes, or null or absent to use the default), `enqueued_at` (Unix time in milliseconds), `cwd`, `argv`, `attempt`, `at_head` |
-| `started` | `pgid` |
+| `started` | `pgid`, `control` (optional, true when the client can signal its own group on instruction) |
+| `group_ready` | `serial` |
+| `group_controlled` | `serial`, `applied` |
+| `exiting` | — |
+| `exit_thawed` | — |
 | `redeclare` | `pgid` (absent while waiting), `mem`, `enqueued_at`, `attempt` |
 | `done` | `exit`, `peak` |
 | `cancel` | — |
@@ -138,8 +147,17 @@ Daemon → client:
 | `status` | `jobs` (entries from the queue snapshot, in display order) |
 | `status_end` | — |
 | `refused` | `message` |
-| `frozen` / `resumed` | — |
+| `prepare_group` | `serial` |
+| `control_group` | `serial`, `action` (`freeze` or `resume`) |
+| `frozen_heartbeat` | `elapsed` (seconds), `position` (in resume order) |
+| `exit_acknowledged` | — |
 | `cliff_kill` | `attempt` |
+
+`maq run` answers `prepare_group` without signaling. The daemon processes queued lifecycle events
+and rechecks eligibility before authorizing the action with `control_group`. A prepare expires after
+one tick interval. The client applies a matching authorized action to its own group before
+acknowledging it and prints `frozen` or `resumed` on success. `exit_thawed` confirms that SIGCONT
+released a stopped group for exit.
 
 After `cliff_kill`, `maq run` waits for the group to exit, then sends a new `request` with
 `at_head: true` and `attempt: 2`. After a second `cliff_kill` it exits 137.
@@ -148,8 +166,8 @@ After `cliff_kill`, `maq run` waits for the group to exit, then sends a new `req
 re-declare their jobs. Any other version: the client exits 125 with `run maq service install`.
 
 **Orphan.** If the socket drops without `done` while the daemon runs, the job becomes an **Orphan**: it
-keeps its reservation while its process group has processes; the brake and the cliff treat it like any
-job; nobody requeues it.
+keeps its reservation while its process group has processes. The brake applies the ownership rule in
+§10. Nobody requeues the orphan.
 
 ## 7. Restart without a state file
 
@@ -188,7 +206,8 @@ Each tick reads:
   overrides.
 - **Pressure gate**: closes when nc/c < 1.0; reopens when nc/c > 1.25 for 10 s; always closed at
   pressure level 4.
-- **Order.** Frozen jobs resume before any new admission. Then the head of the queue (oldest
+- **Order.** Frozen jobs with a connected owner resume before any new admission. An ownerless group
+  keeps its reservation. Then the head of the queue (oldest
   `enqueued_at`, `at_head` requests first) starts if its request fits. A later job may start before the
   head when its request fits, but only while the head has waited less than **T** (10 min); after T
   nothing starts until the head fits.
@@ -197,13 +216,20 @@ Each tick reads:
 
 ## 10. Brake
 
-On queue jobs only (running and orphan), never the oldest running job.
+On queue jobs only. The daemon protects its oldest running job when it authorizes a freeze.
+The owning client delivers the signal while it still holds the command's unreaped leader.
+The condition can change after authorization while the action is crossing the socket.
+The daemon selects groups by the order in which their starts were recorded. Without an owning
+client the brake cannot establish group identity at delivery. It skips that group, keeps any
+freeze reservation while the group lives and continues servicing connected jobs.
 
 - **Freeze**: when the 5 s average of nc/c < 1.0, SIGSTOP the newest running job's process group. At
   least 20 s between two freezes. Repeat while the condition holds, until only the oldest runs. When the
   oldest runs alone, the brake does nothing.
-- **Resume**: when nc/c > 1.25 for the job's calm time (10 s), SIGCONT the oldest frozen job; one at a
+- **Resume**: when nc/c > 1.25 for the job's calm time (10 s), SIGCONT the frozen job that started first; one at a
   time, at least 20 s between two resumes.
+- **Last runner.** If no queue job is running, immediately resume the oldest frozen job that has an
+  owning client. The calm time and resume interval apply again once a job is running.
 - **Damping**: a job frozen again within 5 min of its resume doubles its calm time: 10, 20, 40, 80, at
   most 160 s. The counter resets after 5 min running without a freeze.
 

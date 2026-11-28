@@ -1,10 +1,11 @@
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(crate) const VERSION: u32 = 1;
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(60);
 // macOS already limits the argv passed to exec. Leave room for JSON escaping and metadata.
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 // A status entry includes the request's strings plus the daemon's metadata.
@@ -14,10 +15,28 @@ pub(crate) const STARTED_PREFIX: &[u8] = b"{\"type\":\"started\",\"pgid\":";
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ClientMessage {
-    Hello { v: u32 },
+    Hello {
+        v: u32,
+    },
     Request(Request),
-    Started { pgid: i32 },
-    Done { exit: i32, peak: u64 },
+    Started {
+        pgid: i32,
+        #[serde(default)]
+        control: bool,
+    },
+    GroupReady {
+        serial: u64,
+    },
+    GroupControlled {
+        serial: u64,
+        applied: bool,
+    },
+    Exiting,
+    ExitThawed,
+    Done {
+        exit: i32,
+        peak: u64,
+    },
     Cancel,
     Status,
 }
@@ -37,7 +56,15 @@ pub(crate) struct Request {
 pub(crate) enum State {
     Waiting,
     Running,
+    Frozen,
     Orphan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GroupAction {
+    Freeze,
+    Resume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +74,7 @@ pub(crate) enum Reason {
     Head,
     Pressure,
     Measurement,
+    Brake,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,6 +97,18 @@ pub(crate) enum DaemonMessage {
         id: u64,
         nice: u8,
     },
+    PrepareGroup {
+        serial: u64,
+    },
+    ControlGroup {
+        serial: u64,
+        action: GroupAction,
+    },
+    FrozenHeartbeat {
+        elapsed: u64,
+        position: usize,
+    },
+    ExitAcknowledged,
     Finished {
         peak: u64,
     },

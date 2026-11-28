@@ -4,24 +4,26 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, SystemTime};
 
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::oneshot;
 use tokio::time::{self, Instant};
 
 use crate::cli::{diagnostic, memory};
 use crate::config::Config;
 use crate::ffi;
 use crate::protocol::{
-    self, ClientMessage, DaemonMessage, Frame, JobStatus, Reason, Request, State, VERSION,
+    self, ClientMessage, DaemonMessage, Frame, GroupAction, HEARTBEAT, JobStatus, Reason, Request,
+    State, VERSION,
 };
 
 const SETUP_ERROR: i32 = 125;
 const DAEMON_RETRY: Duration = Duration::from_secs(30);
-const HEARTBEAT: Duration = Duration::from_secs(60);
 
 pub(crate) struct Signals {
     interrupt: Signal,
@@ -174,7 +176,7 @@ pub(crate) async fn run(path: &Path, mem: Option<u64>, argv: &[OsString]) -> io:
             } => (id, nice, memory_request),
             WaitResult::Cancelled(sig) => return Ok(128 + sig),
         };
-    let (code, command_peak) = run_granted(&session, &mut signals, argv, id, nice).await?;
+    let (code, command_peak) = run_granted(&mut session, &mut signals, argv, id, nice).await?;
     let peak = report_done(&mut session, code, command_peak).await;
     if let Some(request) = memory_request.filter(|&request| peak > request) {
         diagnostic(format_args!(
@@ -195,11 +197,19 @@ async fn report_done(session: &mut Session, exit: i32, command_peak: u64) -> u64
                 peak: command_peak,
             })
             .await?;
-        session.receive().await
+        loop {
+            match session.receive().await? {
+                DaemonMessage::ControlGroup { .. }
+                | DaemonMessage::PrepareGroup { .. }
+                | DaemonMessage::ExitAcknowledged
+                | DaemonMessage::FrozenHeartbeat { .. } => {}
+                reply => break Ok(reply),
+            }
+        }
     })
     .await;
     match result {
-        Ok(Ok(DaemonMessage::Finished { peak })) => command_peak.max(peak),
+        Ok(Ok::<_, io::Error>(DaemonMessage::Finished { peak })) => command_peak.max(peak),
         _ => command_peak,
     }
 }
@@ -245,6 +255,7 @@ async fn wait_for_grant(
                         Reason::Head => "waiting behind the head".into(),
                         Reason::Pressure => "waiting for the pressure gate".into(),
                         Reason::Measurement => "waiting for job measurements".into(),
+                        Reason::Brake => "waiting for the brake".into(),
                     };
                     if previous.as_ref() != Some(&label) {
                         previous = Some(label.clone());
@@ -267,15 +278,169 @@ async fn wait_for_grant(
     }
 }
 
+enum Exit {
+    Running,
+    AwaitingAcknowledgement { signal: i32, deadline: Instant },
+    Forwarded,
+}
+
+impl Exit {
+    fn pending(&self) -> Option<(i32, Instant)> {
+        match *self {
+            Self::AwaitingAcknowledgement { signal, deadline } => Some((signal, deadline)),
+            _ => None,
+        }
+    }
+}
+
+struct RunningJob {
+    pgid: i32,
+    frozen: bool,
+    exit: Exit,
+    last_control: u64,
+    prepared: Option<u64>,
+}
+
+impl RunningJob {
+    fn prepare(&mut self, serial: u64) -> bool {
+        if serial <= self.last_control || !matches!(self.exit, Exit::Running) {
+            return false;
+        }
+        self.last_control = serial;
+        self.prepared = Some(serial);
+        true
+    }
+
+    fn control(&mut self, serial: u64, action: GroupAction) -> bool {
+        if self
+            .prepared
+            .take_if(|prepared| *prepared == serial)
+            .is_none()
+        {
+            return false;
+        }
+        // This loop is the only waiter. WNOWAIT checks liveness without freeing
+        // the leader's PID, so even an exit right here cannot recycle the PGID.
+        if !matches!(self.exit, Exit::Running)
+            || !matches!(ffi::child_has_exited(self.pgid), Ok(false))
+        {
+            return false;
+        }
+        let signal = match action {
+            GroupAction::Freeze => libc::SIGSTOP,
+            GroupAction::Resume => libc::SIGCONT,
+        };
+        if ffi::signal_group(self.pgid, signal).is_err() {
+            return false;
+        }
+        self.frozen = action == GroupAction::Freeze;
+        true
+    }
+
+    fn thaw(&mut self) -> bool {
+        if self.frozen && ffi::signal_group(self.pgid, libc::SIGCONT).is_ok() {
+            self.frozen = false;
+            return true;
+        }
+        false
+    }
+
+    fn forward_exit(&mut self, signal: i32) -> bool {
+        let _ = ffi::signal_group(self.pgid, signal);
+        self.exit = Exit::Forwarded;
+        self.thaw()
+    }
+
+    fn release_on_disconnect(&mut self) -> bool {
+        if let Some((signal, _)) = self.exit.pending() {
+            self.forward_exit(signal)
+        } else {
+            self.thaw()
+        }
+    }
+}
+
+async fn at(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_running(session: &mut Session, message: &ClientMessage) -> bool {
+    matches!(
+        time::timeout(Config::default().tick, session.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn apply_group_control(
+    session: &mut Session,
+    job: &mut RunningJob,
+    notices: &mut BrakeNotices,
+    serial: u64,
+    action: GroupAction,
+) -> bool {
+    let applied = job.control(serial, action);
+    let connected =
+        send_running(session, &ClientMessage::GroupControlled { serial, applied }).await;
+    if applied {
+        notices.report(match action {
+            GroupAction::Freeze => "frozen",
+            GroupAction::Resume => "resumed",
+        });
+    }
+    connected
+}
+
+struct BrakeNotices {
+    sender: SyncSender<(usize, String)>,
+    skipped: usize,
+}
+
+impl BrakeNotices {
+    fn report(&mut self, message: impl Into<String>) {
+        if self.sender.try_send((self.skipped, message.into())).is_ok() {
+            self.skipped = 0;
+        } else {
+            self.skipped = self.skipped.saturating_add(1);
+        }
+    }
+}
+
+fn brake_notices() -> (BrakeNotices, oneshot::Receiver<()>) {
+    // A full stderr pipe must not strand a stopped group or delay an acknowledgement.
+    let (sender, output) = sync_channel::<(usize, String)>(8);
+    let (finished, flushed) = oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("maq brake notices".into())
+        .spawn(move || {
+            // The command may own a TOSTOP terminal while maq reports the brake.
+            if ffi::allow_background_tty_output().is_err() {
+                return;
+            }
+            for (skipped, message) in output {
+                if skipped != 0 {
+                    diagnostic(format_args!(
+                        "skipped {skipped} brake notice(s) while stderr was backed up"
+                    ));
+                }
+                diagnostic(message);
+            }
+            let _ = finished.send(());
+        });
+    (BrakeNotices { sender, skipped: 0 }, flushed)
+}
+
 async fn run_granted(
-    session: &Session,
+    session: &mut Session,
     signals: &mut Signals,
     argv: &[OsString],
     id: u64,
     nice: u8,
 ) -> io::Result<(i32, u64)> {
     // Subscribe before spawn so even a command that exits immediately wakes the waiter.
-    let mut child_exit = signal(SignalKind::child())?;
+    let child_exit = signal(SignalKind::child())?;
     let foreground = ffi::Foreground::capture();
     let mut command = command(argv);
     command.env("MAQ_JOB", id.to_string());
@@ -285,7 +450,7 @@ async fn run_granted(
         session.writer.as_ref().as_raw_fd(),
         nice,
     );
-    let mut child = match tokio::process::Command::from(command).spawn() {
+    let child = match tokio::process::Command::from(command).spawn() {
         Ok(child) => child,
         Err(error) => return Ok((exec_error(&error), 0)),
     };
@@ -293,8 +458,26 @@ async fn run_granted(
         .id()
         .and_then(|pid| i32::try_from(pid).ok())
         .ok_or_else(|| io::Error::other("spawned command has no process group"))?;
+    Ok(wait_for_child(session, signals, child, child_exit, pgid).await)
+}
+
+async fn wait_for_child(
+    session: &mut Session,
+    signals: &mut Signals,
+    mut child: tokio::process::Child,
+    mut child_exit: Signal,
+    pgid: i32,
+) -> (i32, u64) {
+    let (mut notices, flushed) = brake_notices();
     let mut peak = 0;
-    let mut exiting = false;
+    let mut job = RunningJob {
+        pgid,
+        frozen: false,
+        exit: Exit::Running,
+        last_control: 0,
+        prepared: None,
+    };
+    let mut connected = true;
     let mut observe_exit = true;
     let result = loop {
         if observe_exit {
@@ -302,6 +485,8 @@ async fn run_granted(
                 Ok(true) => {
                     // Read the lifetime peak while the exited child is still waitable.
                     peak = ffi::process_peak(pgid).unwrap_or_default();
+                    // A leader may be killed while its descendants are still stopped.
+                    job.thaw();
                     break child.wait().await;
                 }
                 Ok(false) => {}
@@ -312,16 +497,66 @@ async fn run_granted(
                 }
             }
         }
+        let exit_deadline = job.exit.pending().map(|(_, deadline)| deadline);
+        let mut thawed = false;
+        let was_connected = connected;
         tokio::select! {
             biased;
             _ = child_exit.recv(), if observe_exit => {}
             status = child.wait(), if !observe_exit => break status,
             sig = signals.recv() => {
-                let _ = ffi::signal_group(pgid, if exiting { libc::SIGKILL } else { sig });
-                exiting = true;
+                if !matches!(job.exit, Exit::Running) {
+                    thawed = job.forward_exit(libc::SIGKILL);
+                } else if connected {
+                    job.exit = Exit::AwaitingAcknowledgement {
+                        signal: sig,
+                        deadline: Instant::now() + Config::default().tick,
+                    };
+                    connected = send_running(session, &ClientMessage::Exiting).await;
+                } else {
+                    job.forward_exit(sig);
+                }
+            }
+            message = session.receive(), if connected => match message {
+                Ok(DaemonMessage::PrepareGroup { serial }) => {
+                    if job.prepare(serial) {
+                        connected = send_running(session, &ClientMessage::GroupReady { serial }).await;
+                    }
+                }
+                Ok(DaemonMessage::ControlGroup { serial, action }) => {
+                    connected = apply_group_control(session, &mut job, &mut notices, serial, action).await;
+                }
+                Ok(DaemonMessage::ExitAcknowledged) => {
+                    if let Some((signal, _)) = job.exit.pending() {
+                        thawed = job.forward_exit(signal);
+                    }
+                }
+                Ok(DaemonMessage::FrozenHeartbeat { elapsed, position }) => {
+                    if job.frozen {
+                        notices.report(format!("still frozen: {elapsed}s elapsed, position {position}"));
+                    }
+                }
+                _ => connected = false,
+            },
+            () = at(exit_deadline) => {
+                connected = false;
+            }
+        }
+        if thawed {
+            notices.report("resumed");
+            if connected {
+                connected = send_running(session, &ClientMessage::ExitThawed).await;
+            }
+        }
+        if was_connected && !connected {
+            let _ = session.writer.shutdown().await;
+            if job.release_on_disconnect() {
+                notices.report("resumed");
             }
         }
     };
+    drop(notices);
+    let _ = time::timeout(Config::default().tick, flushed).await;
     let code = match result {
         Ok(status) => exit_code(status),
         Err(error) => {
@@ -329,7 +564,7 @@ async fn run_granted(
             SETUP_ERROR
         }
     };
-    Ok((code, peak))
+    (code, peak)
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -369,6 +604,7 @@ fn print_job(output: &mut impl Write, job: &JobStatus) -> io::Result<()> {
     let state = match job.state {
         State::Waiting => "waiting",
         State::Running => "running",
+        State::Frozen => "frozen",
         State::Orphan => "orphan",
     };
     let footprint = job.footprint.map_or_else(|| "-".into(), memory);

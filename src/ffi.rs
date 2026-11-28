@@ -255,6 +255,10 @@ fn group_pids(pgid: i32) -> io::Result<Vec<i32>> {
 }
 
 pub(crate) fn child_has_exited(pid: i32) -> io::Result<bool> {
+    // Darwin <sys/signal.h> values, not yet exposed by libc on macOS.
+    const CLD_EXITED: libc::c_int = 1;
+    const CLD_KILLED: libc::c_int = 2;
+    const CLD_DUMPED: libc::c_int = 3;
     let id = u32::try_from(pid).map_err(io::Error::other)?;
     let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: pid identifies our child and status is writable. WNOWAIT leaves it
@@ -268,7 +272,13 @@ pub(crate) fn child_has_exited(pid: i32) -> io::Result<bool> {
         )
     })?;
     // SAFETY: waitid populated the exit status or left the zeroed record untouched.
-    Ok(unsafe { status.assume_init().si_pid() } == pid)
+    let status = unsafe { status.assume_init() };
+    // Darwin can return the child's PID with CLD_STOPPED even with WEXITED.
+    // A stopped group still needs its client to receive and deliver SIGCONT.
+    Ok(
+        matches!(status.si_code, CLD_EXITED | CLD_KILLED | CLD_DUMPED)
+            && unsafe { status.si_pid() } == pid,
+    )
 }
 
 pub(crate) fn process_peak(pid: i32) -> io::Result<u64> {
@@ -337,7 +347,7 @@ impl Drop for Foreground {
     }
 }
 
-fn set_foreground(tty: RawFd, pgid: i32) -> io::Result<()> {
+fn mask_tty_stop() -> io::Result<libc::sigset_t> {
     // SAFETY: all pointers refer to stack-backed sigsets. Mask only the calling thread.
     unsafe {
         let mut signals: libc::sigset_t = 0;
@@ -348,6 +358,18 @@ fn set_foreground(tty: RawFd, pgid: i32) -> io::Result<()> {
         if result != 0 {
             return Err(io::Error::from_raw_os_error(result));
         }
+        Ok(previous)
+    }
+}
+
+pub(crate) fn allow_background_tty_output() -> io::Result<()> {
+    mask_tty_stop().map(|_| ())
+}
+
+fn set_foreground(tty: RawFd, pgid: i32) -> io::Result<()> {
+    let previous = mask_tty_stop()?;
+    // SAFETY: restore this thread's original mask after using a live terminal descriptor.
+    unsafe {
         let result = zero(libc::tcsetpgrp(tty, pgid));
         libc::pthread_sigmask(libc::SIG_SETMASK, &raw const previous, std::ptr::null_mut());
         result
@@ -381,7 +403,8 @@ pub(crate) fn prepare_command(
 fn announce_started(socket: RawFd, pgid: i32) -> io::Result<()> {
     // Announce from the child before exec: EOF before this frame means no command ran.
     // No allocation or shared runtime state may be used after fork.
-    let mut frame = [0u8; STARTED_PREFIX.len() + 10 + 2];
+    const SUFFIX: &[u8] = b",\"control\":true}\n";
+    let mut frame = [0u8; STARTED_PREFIX.len() + 10 + SUFFIX.len()];
     frame[..STARTED_PREFIX.len()].copy_from_slice(STARTED_PREFIX);
     let mut number = pgid.unsigned_abs();
     let mut reversed = [0u8; 10];
@@ -395,8 +418,8 @@ fn announce_started(socket: RawFd, pgid: i32) -> io::Result<()> {
     for (index, digit) in reversed[..count].iter().rev().enumerate() {
         frame[STARTED_PREFIX.len() + index] = *digit;
     }
-    frame[end..end + 2].copy_from_slice(b"}\n");
-    let frame = &frame[..end + 2];
+    frame[end..end + SUFFIX.len()].copy_from_slice(SUFFIX);
+    let frame = &frame[..end + SUFFIX.len()];
     // SAFETY: frame is initialized and socket is open across the fork.
     let sent = unsafe {
         libc::send(
