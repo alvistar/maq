@@ -24,6 +24,7 @@ use crate::protocol::{
 
 const SETUP_ERROR: i32 = 125;
 const DAEMON_RETRY: Duration = Duration::from_secs(30);
+const KILLED: i32 = 128 + libc::SIGKILL;
 
 pub(crate) struct Signals {
     interrupt: Signal,
@@ -148,10 +149,9 @@ pub(crate) async fn run(path: &Path, mem: Option<u64>, argv: &[OsString]) -> io:
         sig = signals.recv() => return Ok(128 + sig),
         connected = async { Session::hello(connect(path).await?).await } => connected?,
     };
-    let now = SystemTime::now();
-    let request = ClientMessage::Request(Request {
+    let mut request = Request {
         mem,
-        enqueued_at: protocol::timestamp(now),
+        enqueued_at: protocol::timestamp(SystemTime::now()),
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
         argv: argv
             .iter()
@@ -159,33 +159,80 @@ pub(crate) async fn run(path: &Path, mem: Option<u64>, argv: &[OsString]) -> io:
             .collect(),
         attempt: 1,
         at_head: false,
-    });
+        previous_peak: None,
+    };
+    loop {
+        let (status, peak) = run_attempt(&mut session, &mut signals, argv, &request).await?;
+        match status {
+            AttemptStatus::Exited(code) | AttemptStatus::Undrained(code) => return Ok(code),
+            AttemptStatus::Cliff { max_attempts } if request.attempt < max_attempts => {
+                request.attempt += 1;
+                request.at_head = true;
+                request.previous_peak = Some(peak);
+            }
+            AttemptStatus::Cliff { .. } => {
+                diagnostic(format_args!(
+                    "killed at the cliff {} times, not retrying",
+                    request.attempt
+                ));
+                return Ok(KILLED);
+            }
+        }
+    }
+}
+
+enum AttemptStatus {
+    Exited(i32),
+    Cliff { max_attempts: u32 },
+    Undrained(i32),
+}
+
+async fn run_attempt(
+    session: &mut Session,
+    signals: &mut Signals,
+    argv: &[OsString],
+    request: &Request,
+) -> io::Result<(AttemptStatus, u64)> {
+    let message = ClientMessage::Request(request.clone());
     tokio::select! {
         biased;
         // The connection closes on return, discarding any incomplete request frame.
-        sig = signals.recv() => return Ok(128 + sig),
-        sent = session.send(&request) => sent?,
+        sig = signals.recv() => return Ok((AttemptStatus::Exited(128 + sig), 0)),
+        sent = session.send(&message) => sent?,
     }
 
     let (id, nice, memory_request) =
-        match wait_for_grant(&mut session, &mut signals, mem, diagnostic).await? {
+        match wait_for_grant(session, signals, request.mem, request.at_head, diagnostic).await? {
             WaitResult::Grant {
                 id,
                 nice,
                 memory_request,
             } => (id, nice, memory_request),
-            WaitResult::Cancelled(sig) => return Ok(128 + sig),
+            WaitResult::Cancelled(sig) => return Ok((AttemptStatus::Exited(128 + sig), 0)),
         };
-    let (code, command_peak) = run_granted(&mut session, &mut signals, argv, id, nice).await?;
-    let peak = report_done(&mut session, code, command_peak).await;
-    if let Some(request) = memory_request.filter(|&request| peak > request) {
-        diagnostic(format_args!(
-            "peak {} > request {}",
-            memory(peak),
-            memory(request)
-        ));
+    let (status, command_peak) =
+        run_granted(session, signals, argv, id, nice, request.attempt).await?;
+    let code = match status {
+        AttemptStatus::Exited(code) => code,
+        // The retry request completes this attempt in the same daemon turn as enqueue.
+        AttemptStatus::Cliff { max_attempts } if request.attempt < max_attempts => {
+            return Ok((status, command_peak));
+        }
+        AttemptStatus::Cliff { .. } => KILLED,
+        // Closing the session leaves the reservation with the orphan until the group is gone.
+        AttemptStatus::Undrained(_) => return Ok((status, command_peak)),
+    };
+    let peak = report_done(session, code, command_peak).await;
+    if let Some(request) = memory_request
+        && let Some(warning) = peak_warning(peak, request)
+    {
+        diagnostic(warning);
     }
-    Ok(code)
+    Ok((status, peak))
+}
+
+fn peak_warning(peak: u64, request: u64) -> Option<String> {
+    (peak > request).then(|| format!("peak {} > request {}", memory(peak), memory(request)))
 }
 
 async fn report_done(session: &mut Session, exit: i32, command_peak: u64) -> u64 {
@@ -200,6 +247,7 @@ async fn report_done(session: &mut Session, exit: i32, command_peak: u64) -> u64
         loop {
             match session.receive().await? {
                 DaemonMessage::ControlGroup { .. }
+                | DaemonMessage::CliffKill { .. }
                 | DaemonMessage::PrepareGroup { .. }
                 | DaemonMessage::ExitAcknowledged
                 | DaemonMessage::FrozenHeartbeat { .. } => {}
@@ -227,6 +275,7 @@ async fn wait_for_grant(
     session: &mut Session,
     signals: &mut Signals,
     requested: Option<u64>,
+    mut requeued: bool,
     mut report: impl FnMut(String),
 ) -> io::Result<WaitResult> {
     let started = Instant::now();
@@ -243,10 +292,18 @@ async fn wait_for_grant(
                 return Ok(WaitResult::Cancelled(sig));
             }
             message = session.receive() => match message? {
-                DaemonMessage::Accepted { mem } => {
-                    if requested.is_none() { report(format!("no --mem specified, requesting {}", memory(mem))); }
+                DaemonMessage::Accepted { mem, previous_peak } => {
+                    if std::mem::take(&mut requeued) {
+                        if let Some(warning) = previous_peak.and_then(|peak| peak_warning(peak, mem)) {
+                            report(warning);
+                        }
+                        report("requeued at the head".into());
+                    } else if requested.is_none() {
+                        report(format!("no --mem specified, requesting {}", memory(mem)));
+                    }
                     memory_request = Some(mem);
                 }
+                DaemonMessage::FrozenHeartbeat { .. } if requeued => {}
                 DaemonMessage::State { state: State::Waiting, reason, position: current, need, free } => {
                     position = Some(current);
                     let label = match reason {
@@ -282,6 +339,7 @@ enum Exit {
     Running,
     AwaitingAcknowledgement { signal: i32, deadline: Instant },
     Forwarded,
+    Cliff { max_attempts: u32 },
 }
 
 impl Exit {
@@ -295,6 +353,7 @@ impl Exit {
 
 struct RunningJob {
     pgid: i32,
+    attempt: u32,
     frozen: bool,
     exit: Exit,
     last_control: u64,
@@ -329,11 +388,23 @@ impl RunningJob {
         let signal = match action {
             GroupAction::Freeze => libc::SIGSTOP,
             GroupAction::Resume => libc::SIGCONT,
+            GroupAction::CliffKill => libc::SIGKILL,
         };
         if ffi::signal_group(self.pgid, signal).is_err() {
             return false;
         }
         self.frozen = action == GroupAction::Freeze;
+        true
+    }
+
+    fn cliff_kill(&mut self, serial: u64, attempt: u32, max_attempts: u32) -> bool {
+        if attempt != self.attempt
+            || attempt > max_attempts
+            || !self.control(serial, GroupAction::CliffKill)
+        {
+            return false;
+        }
+        self.exit = Exit::Cliff { max_attempts };
         true
     }
 
@@ -374,21 +445,21 @@ async fn send_running(session: &mut Session, message: &ClientMessage) -> bool {
     )
 }
 
-async fn apply_group_control(
+async fn acknowledge_group_control(
     session: &mut Session,
-    job: &mut RunningJob,
     notices: &mut BrakeNotices,
     serial: u64,
     action: GroupAction,
+    applied: bool,
 ) -> bool {
-    let applied = job.control(serial, action);
     let connected =
         send_running(session, &ClientMessage::GroupControlled { serial, applied }).await;
     if applied {
-        notices.report(match action {
-            GroupAction::Freeze => "frozen",
-            GroupAction::Resume => "resumed",
-        });
+        match action {
+            GroupAction::Freeze => notices.report("frozen"),
+            GroupAction::Resume => notices.report("resumed"),
+            GroupAction::CliffKill => {}
+        }
     }
     connected
 }
@@ -438,7 +509,8 @@ async fn run_granted(
     argv: &[OsString],
     id: u64,
     nice: u8,
-) -> io::Result<(i32, u64)> {
+    attempt: u32,
+) -> io::Result<(AttemptStatus, u64)> {
     // Subscribe before spawn so even a command that exits immediately wakes the waiter.
     let child_exit = signal(SignalKind::child())?;
     let foreground = ffi::Foreground::capture();
@@ -452,13 +524,86 @@ async fn run_granted(
     );
     let child = match tokio::process::Command::from(command).spawn() {
         Ok(child) => child,
-        Err(error) => return Ok((exec_error(&error), 0)),
+        Err(error) => return Ok((AttemptStatus::Exited(exec_error(&error)), 0)),
     };
     let pgid = child
         .id()
         .and_then(|pid| i32::try_from(pid).ok())
         .ok_or_else(|| io::Error::other("spawned command has no process group"))?;
-    Ok(wait_for_child(session, signals, child, child_exit, pgid).await)
+    let job = RunningJob {
+        pgid,
+        attempt,
+        frozen: false,
+        exit: Exit::Running,
+        last_control: 0,
+        prepared: None,
+    };
+    Ok(wait_for_child(session, signals, child, child_exit, job).await)
+}
+
+enum GroupExit {
+    Confirmed,
+    Cancelled(i32),
+    Unverified,
+}
+
+async fn wait_for_group_exit(pgid: i32, signals: &mut Signals) -> GroupExit {
+    // Keep the leader unreaped throughout the probe so the group number cannot be reused.
+    loop {
+        match ffi::group_has_live_members(pgid) {
+            Ok(false) => return GroupExit::Confirmed,
+            Ok(true) => {}
+            Err(error) => {
+                diagnostic(format_args!(
+                    "could not confirm cliff victim exited: {error}"
+                ));
+                return GroupExit::Unverified;
+            }
+        }
+        tokio::select! {
+            sig = signals.recv() => return GroupExit::Cancelled(sig),
+            () = time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+}
+
+async fn reap_job(
+    job: &mut RunningJob,
+    child: &mut tokio::process::Child,
+    signals: &mut Signals,
+) -> (AttemptStatus, u64) {
+    // Read the lifetime peak while the exited child is still waitable.
+    let peak = ffi::process_peak(job.pgid).unwrap_or_default();
+    let status = if let Exit::Cliff { max_attempts } = job.exit {
+        let drained = wait_for_group_exit(job.pgid, signals).await;
+        let result = child.wait().await;
+        // The leader can finish between the exit check and delivery to the group.
+        let killed = result
+            .as_ref()
+            .is_ok_and(|status| status.signal() == Some(libc::SIGKILL));
+        match (drained, killed) {
+            (GroupExit::Confirmed, true) => AttemptStatus::Cliff { max_attempts },
+            (GroupExit::Confirmed, false) => AttemptStatus::Exited(reap_status(result)),
+            (GroupExit::Cancelled(sig), _) => AttemptStatus::Undrained(128 + sig),
+            (GroupExit::Unverified, true) => AttemptStatus::Undrained(KILLED),
+            (GroupExit::Unverified, false) => AttemptStatus::Undrained(reap_status(result)),
+        }
+    } else {
+        // A leader may be killed while its descendants are still stopped.
+        job.thaw();
+        AttemptStatus::Exited(reap_status(child.wait().await))
+    };
+    (status, peak)
+}
+
+fn reap_status(result: io::Result<ExitStatus>) -> i32 {
+    match result {
+        Ok(status) => exit_code(status),
+        Err(error) => {
+            diagnostic(error);
+            SETUP_ERROR
+        }
+    }
 }
 
 async fn wait_for_child(
@@ -466,29 +611,15 @@ async fn wait_for_child(
     signals: &mut Signals,
     mut child: tokio::process::Child,
     mut child_exit: Signal,
-    pgid: i32,
-) -> (i32, u64) {
+    mut job: RunningJob,
+) -> (AttemptStatus, u64) {
     let (mut notices, flushed) = brake_notices();
-    let mut peak = 0;
-    let mut job = RunningJob {
-        pgid,
-        frozen: false,
-        exit: Exit::Running,
-        last_control: 0,
-        prepared: None,
-    };
     let mut connected = true;
     let mut observe_exit = true;
     let result = loop {
         if observe_exit {
-            match ffi::child_has_exited(pgid) {
-                Ok(true) => {
-                    // Read the lifetime peak while the exited child is still waitable.
-                    peak = ffi::process_peak(pgid).unwrap_or_default();
-                    // A leader may be killed while its descendants are still stopped.
-                    job.thaw();
-                    break child.wait().await;
-                }
+            match ffi::child_has_exited(job.pgid) {
+                Ok(true) => break reap_job(&mut job, &mut child, signals).await,
                 Ok(false) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
@@ -503,8 +634,20 @@ async fn wait_for_child(
         tokio::select! {
             biased;
             _ = child_exit.recv(), if observe_exit => {}
-            status = child.wait(), if !observe_exit => break status,
+            status = child.wait(), if !observe_exit => {
+                let code = reap_status(status);
+                let status = if matches!(job.exit, Exit::Cliff { .. }) {
+                    AttemptStatus::Undrained(KILLED)
+                } else {
+                    AttemptStatus::Exited(code)
+                };
+                break (status, 0);
+            }
             sig = signals.recv() => {
+                if matches!(job.exit, Exit::Cliff { .. }) {
+                    // A successful group signal can leave a member alive.
+                    break (AttemptStatus::Undrained(128 + sig), 0);
+                }
                 if !matches!(job.exit, Exit::Running) {
                     thawed = job.forward_exit(libc::SIGKILL);
                 } else if connected {
@@ -524,7 +667,12 @@ async fn wait_for_child(
                     }
                 }
                 Ok(DaemonMessage::ControlGroup { serial, action }) => {
-                    connected = apply_group_control(session, &mut job, &mut notices, serial, action).await;
+                    let applied = job.control(serial, action);
+                    connected = acknowledge_group_control(session, &mut notices, serial, action, applied).await;
+                }
+                Ok(DaemonMessage::CliffKill { serial, attempt: victim_attempt, max_attempts }) => {
+                    let applied = job.cliff_kill(serial, victim_attempt, max_attempts);
+                    connected = acknowledge_group_control(session, &mut notices, serial, GroupAction::CliffKill, applied).await;
                 }
                 Ok(DaemonMessage::ExitAcknowledged) => {
                     if let Some((signal, _)) = job.exit.pending() {
@@ -555,16 +703,12 @@ async fn wait_for_child(
             }
         }
     };
+    if matches!(result.0, AttemptStatus::Cliff { .. }) {
+        notices.report("killed at the cliff");
+    }
     drop(notices);
     let _ = time::timeout(Config::default().tick, flushed).await;
-    let code = match result {
-        Ok(status) => exit_code(status),
-        Err(error) => {
-            diagnostic(error);
-            SETUP_ERROR
-        }
-    };
-    (code, peak)
+    result
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -625,6 +769,90 @@ fn print_job(output: &mut impl Write, job: &JobStatus) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn wrapper_signal_cancels_a_cliff_victim_with_a_live_leader() {
+        let (socket, _peer) = UnixStream::pair().expect("socket pair");
+        let (reader, writer) = socket.into_split();
+        let mut session = Session {
+            reader: BufReader::new(reader),
+            writer,
+            frame: Frame::default(),
+        };
+        let child_exit = signal(SignalKind::child()).expect("child signal");
+        // Use a separate test signal to leave other tests' INT/TERM/HUP watchers alone.
+        let mut signals = Signals {
+            interrupt: signal(SignalKind::user_defined1()).expect("test interrupt"),
+            terminate: signal(SignalKind::terminate()).expect("termination signal"),
+            hangup: signal(SignalKind::hangup()).expect("hangup signal"),
+        };
+        let mut command = Command::new("/bin/cat");
+        command.stdin(std::process::Stdio::piped()).process_group(0);
+        let mut child = tokio::process::Command::from(command)
+            .spawn()
+            .expect("fixture child");
+        let _input = child.stdin.take().expect("keep fixture alive");
+        let pgid = i32::try_from(child.id().expect("child PID")).expect("Darwin PID");
+        let job = RunningJob {
+            pgid,
+            attempt: 1,
+            frozen: false,
+            exit: Exit::Cliff { max_attempts: 2 },
+            last_control: 1,
+            prepared: None,
+        };
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-USR1", &std::process::id().to_string()])
+                .status()
+                .expect("send test interrupt")
+                .success()
+        );
+        let (status, _) = time::timeout(
+            Duration::from_secs(1),
+            wait_for_child(&mut session, &mut signals, child, child_exit, job),
+        )
+        .await
+        .expect("wrapper signal cancels waiting for the leader");
+        assert!(matches!(status, AttemptStatus::Undrained(code) if code == 128 + libc::SIGINT));
+    }
+
+    #[tokio::test]
+    async fn cliff_control_preserves_a_command_that_won_the_race_to_exit() {
+        let mut child_exit = signal(SignalKind::child()).expect("child signal");
+        let mut signals = Signals::new().expect("signal watchers");
+        for code in [0, 137] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", &format!("exit {code}")])
+                .process_group(0);
+            let mut child = tokio::process::Command::from(command)
+                .spawn()
+                .expect("fixture child");
+            let pgid = i32::try_from(child.id().expect("child PID")).expect("Darwin PID");
+            time::timeout(Duration::from_secs(2), async {
+                while !ffi::child_has_exited(pgid).expect("observe fixture exit") {
+                    child_exit.recv().await;
+                }
+            })
+            .await
+            .expect("child exited");
+            // The group signal was accepted while the leader was exiting.
+            let mut job = RunningJob {
+                pgid,
+                attempt: 1,
+                frozen: false,
+                exit: Exit::Cliff { max_attempts: 2 },
+                last_control: 1,
+                prepared: None,
+            };
+            let (status, _) = reap_job(&mut job, &mut child, &mut signals).await;
+            assert!(
+                matches!(status, AttemptStatus::Exited(actual) if actual == code),
+                "normal exit {code} must not requeue"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn missing_socket_retries_for_thirty_seconds() {
         let started = Instant::now();
@@ -649,7 +877,7 @@ mod tests {
         };
         let mut signals = Signals::new().expect("signal watchers");
         let (reports, mut emitted) = tokio::sync::mpsc::unbounded_channel();
-        let wait = wait_for_grant(&mut session, &mut signals, Some(1), move |message| {
+        let wait = wait_for_grant(&mut session, &mut signals, Some(1), false, move |message| {
             reports.send(message).expect("report reader");
         });
         let daemon = async {

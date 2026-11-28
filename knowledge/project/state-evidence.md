@@ -18,6 +18,7 @@ stale_after: 2027-02-28
 - 2026-11-28: the native tests in `tests/run_daemon.rs` exercised the binary through a temporary socket, including contention, status, and signal delivery. Admission at the head limit was exercised with an injected time in `src/queue.rs`.
 - 2026-11-28: an injected clock and readings exercised admission through pressure and footprint changes. The [counter playbook](/playbooks/read-macos-memory-counters.md) records the Apple Silicon `vm_stat` comparison. Cliff readings are evidence for tuning.
 - 2026-11-28: a fake clock and readings exercised the brake's ordering, damping and reservations. A native process test stopped and continued a command and observed its exit after TERM. The [real-pressure load run](/playbooks/load-test-the-brake.md) is still owed.
+- 2026-11-28: fake readings and clock exercised cliff thresholds, victim selection, and spacing. An isolated socket drove a native process group through two attempts and verified requeue and exit 137. The real cliff margin remains unmeasured.
 - 2026-11-28: `dist plan` and a local Apple Silicon build produced the expected archive and a formula without a `service` block. The release workflow checks the version before planning. See [regenerate-release-workflow](/playbooks/regenerate-release-workflow.md) for the patch and verification.
 
 **Not yet built:**

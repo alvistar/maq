@@ -43,7 +43,13 @@ delivered. If that leaves no runner, the Queue restores the oldest frozen job
 with an owner without waiting for calm. The client
 holds the group leader unreaped during the call, and declines new control
 once it starts forwarding an exit signal. Use the same control path when
-adding actions that signal the job group.
+adding actions that signal the job group. A client advertises cliff support
+separately so an older brake-capable client can keep running. A cliff retry
+waits for the rest of the group to exit while the client still holds the
+leader's identity. The queue finishes the prior attempt and puts its retry at
+the head in one owner turn so a waiting job cannot take the released
+reservation in between. Uncertain group exit keeps the old reservation with
+the orphan and prevents a second command from starting.
 
 Without a participating client, keep the reservation and decline to signal
 through a numeric group alone. Connected jobs continue. Losing an owner

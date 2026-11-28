@@ -463,6 +463,99 @@ fn a_signal_thaws_the_frozen_group_after_the_daemon_marks_it_exiting() {
     fs::remove_file(path).expect("remove fake listener path");
 }
 
+#[test]
+fn cliff_kill_waits_for_the_group_and_requeues_once_at_the_head() {
+    let daemon = Daemon::start();
+    let path = daemon.dir.join("cliff.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind fake peer");
+    let job = Job::start(daemon.maq().env("MAQ_SOCKET", &path).args([
+        "run",
+        "--mem",
+        "1G",
+        "--",
+        "/usr/bin/perl",
+        "-e",
+        "defined(my $child = fork()) or die; if ($child) { print STDERR qq($child\n); } sleep 30",
+    ]));
+    let mut original_request: Option<Value> = None;
+    let mut descendant: Option<String> = None;
+    let mut wire = connect_fake_peer(&listener);
+    for attempt in 1_u32..=2 {
+        let request = read_brake_frame(&mut wire);
+        if let Some(pid) = descendant.take() {
+            assert_descendant_exited(&pid);
+        }
+        assert_eq!(request["type"], "request");
+        assert_eq!(request["mem"], 1_u64 << 30);
+        assert_eq!(request["attempt"], attempt);
+        assert_eq!(request["at_head"], attempt == 2);
+        assert_eq!(request["previous_peak"].is_u64(), attempt == 2);
+        if let Some(original) = &original_request {
+            for key in ["enqueued_at", "cwd", "argv", "mem"] {
+                assert_eq!(
+                    &request[key],
+                    original.get(key).expect("original request field")
+                );
+            }
+        } else {
+            original_request = Some(request);
+        }
+        send_brake_frame(
+            &mut wire,
+            &serde_json::json!({"type":"accepted","mem":1_u64 << 30}),
+        );
+        if attempt == 2 {
+            assert_eq!(job.line(), "maq: requeued at the head");
+        }
+        send_brake_frame(
+            &mut wire,
+            &serde_json::json!({"type":"grant","id":attempt,"nice":0}),
+        );
+        let started = read_brake_frame(&mut wire);
+        assert_eq!(started["type"], "started");
+        assert_eq!(job.line(), "maq: granted");
+        let pid = job.line();
+        assert!(pid.parse::<u32>().is_ok(), "descendant PID: {pid}");
+        let serial = u64::from(attempt);
+        prepare_brake_test(&mut wire, serial);
+        send_brake_frame(
+            &mut wire,
+            &serde_json::json!({
+                "type":"cliff_kill","serial":serial,"attempt":attempt,"max_attempts":2
+            }),
+        );
+        assert_eq!(
+            read_brake_frame(&mut wire),
+            serde_json::json!({"type":"group_controlled","serial":serial,"applied":true})
+        );
+        assert_eq!(job.line(), "maq: killed at the cliff");
+        if attempt == 1 {
+            descendant = Some(pid);
+        } else {
+            let done = read_brake_frame(&mut wire);
+            assert_eq!(done["type"], "done");
+            assert_eq!(done["exit"], 137);
+            assert_descendant_exited(&pid);
+            send_brake_frame(&mut wire, &serde_json::json!({"type":"finished","peak":0}));
+        }
+    }
+    assert_eq!(job.line(), "maq: killed at the cliff 2 times, not retrying");
+    assert_eq!(job.finish().status.code(), Some(137));
+    fs::remove_file(path).expect("remove fake listener path");
+}
+
+fn assert_descendant_exited(pid: &str) {
+    let process = Command::new("/bin/ps")
+        .args(["-o", "state=", "-p", pid])
+        .output()
+        .expect("descendant status");
+    assert!(
+        !process.status.success() || process.stdout.starts_with(b"Z"),
+        "descendant still live at attempt completion: {:?}",
+        process.stdout
+    );
+}
+
 fn read_brake_frame(wire: &mut BufReader<UnixStream>) -> Value {
     let mut line = String::new();
     wire.read_line(&mut line).expect("client frame");
@@ -484,7 +577,7 @@ fn prepare_brake_test(wire: &mut BufReader<UnixStream>, serial: u64) {
     );
 }
 
-fn grant_brake_test(listener: &std::os::unix::net::UnixListener) -> BufReader<UnixStream> {
+fn connect_fake_peer(listener: &std::os::unix::net::UnixListener) -> BufReader<UnixStream> {
     listener
         .set_nonblocking(true)
         .expect("nonblocking listener");
@@ -505,6 +598,11 @@ fn grant_brake_test(listener: &std::os::unix::net::UnixListener) -> BufReader<Un
     let mut wire = BufReader::new(wire);
     assert_eq!(read_brake_frame(&mut wire)["type"], "hello");
     send_brake_frame(&mut wire, &serde_json::json!({"type":"welcome","v":1}));
+    wire
+}
+
+fn grant_brake_test(listener: &std::os::unix::net::UnixListener) -> BufReader<UnixStream> {
+    let mut wire = connect_fake_peer(listener);
     assert_eq!(read_brake_frame(&mut wire)["type"], "request");
     send_brake_frame(
         &mut wire,
