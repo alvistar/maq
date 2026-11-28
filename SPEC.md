@@ -252,10 +252,12 @@ freeze reservation while the group lives and continues servicing connected jobs.
 - free swap + free disk on `/System/Volumes/VM` < 8 GiB;
 - free swap < 256 MiB for more than 15 s with total swap not growing.
 
-**Victim**, in order: the frozen job that started most recently; else the newest running job, never the
-oldest. Eligible victims have a connected owning client that supports cliff control and an attempt
-within the configured limit. With no eligible victim, the daemon logs that pressure may come from
-outside the queue. The owning client receives `cliff_kill` and delivers SIGKILL to its group.
+**Victim**, in order: the newest frozen job, then the newest running job. The oldest running job
+with a live owner stays protected. Eligible victims have a connected owning client that supports
+cliff control and an attempt within the configured limit. Ownerless groups keep their
+reservations and remain measured while they live. With no eligible victim, the daemon logs that
+pressure may come from outside the queue or from ownerless groups. The owning client receives
+`cliff_kill` and delivers SIGKILL to its group.
 At least 10 s before the next kill is considered.
 `proc_setpcontrol` is not used in v1.
 

@@ -252,7 +252,7 @@ fn sample_tick(
     if queue.cliff_has_no_victim() {
         let _ = writeln!(
             messages,
-            "cliff near: no eligible queue job to kill; pressure may come from outside the queue"
+            "cliff near: no eligible queue job to kill. Pressure may come from outside the queue or from ownerless groups"
         );
     }
     if log.sink.try_send(messages).is_ok() {
@@ -371,6 +371,12 @@ mod tests {
             let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second);
             sample_tick(&mut queue, &Counters(counters), &mut log, now);
             let messages = output.try_recv().expect("tick report");
+            if near {
+                assert!(
+                    messages.contains("outside the queue or from ownerless groups"),
+                    "{messages}"
+                );
+            }
             assert_eq!(
                 messages.contains("no eligible queue job to kill"),
                 near,

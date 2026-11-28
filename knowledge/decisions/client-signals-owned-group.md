@@ -51,8 +51,9 @@ the head in one owner turn so a waiting job cannot take the released
 reservation in between. Uncertain group exit keeps the old reservation with
 the orphan and prevents a second command from starting.
 
-Without a participating client, keep the reservation and decline to signal
-through a numeric group alone. Connected jobs continue. Losing an owner
+Without a participating client, keep measuring the group and keeping its reservation.
+Cliff selection and its oldest-runner protection consider groups with a live owner.
+Connected jobs continue. Losing an owner
 after authorization can leave an unresolved freeze until the group is gone or
 restart reconciliation recovers its owner.
 

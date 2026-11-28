@@ -229,6 +229,10 @@ impl Job {
         self.started_order.is_some() && self.frozen.is_none() && !self.exiting
     }
 
+    fn has_group_owner(&self) -> bool {
+        matches!(self.phase, Phase::Running(_)) && self.control != GroupControl::None
+    }
+
     fn held_by_brake(&self) -> bool {
         // A cliff victim keeps the frozen reservation until its group has exited.
         self.frozen.is_some() && !self.cliff_killed
@@ -400,9 +404,13 @@ impl Queue {
     }
 
     pub(crate) fn oldest_running_job(&self) -> Option<JobId> {
+        self.oldest_running_job_matching(|_| true)
+    }
+
+    fn oldest_running_job_matching(&self, matches: impl Fn(&Job) -> bool) -> Option<JobId> {
         self.jobs
             .iter()
-            .filter(|(_, job)| job.running())
+            .filter(|(_, job)| job.running() && matches(job))
             .min_by_key(|(_, job)| job.started_order)
             .map(|(&id, _)| id)
     }
@@ -419,11 +427,12 @@ impl Queue {
     }
 
     fn cliff_target(&self) -> Option<JobId> {
-        let oldest = self.oldest_running_job();
+        let oldest = self.oldest_running_job_matching(Job::has_group_owner);
         self.jobs
             .iter()
             .filter(|(id, job)| {
-                job.control == GroupControl::Cliff
+                job.has_group_owner()
+                    && job.control == GroupControl::Cliff
                     && !job.exiting
                     && (1..=self.config.max_attempts).contains(&job.request.attempt)
                     && (job.frozen.is_some() || (job.running() && Some(**id) != oldest))
@@ -1014,6 +1023,56 @@ mod tests {
             swap_free_bytes: 0,
             vm_disk_free_bytes: u64::MAX,
         }
+    }
+
+    #[test]
+    fn cliff_protects_the_oldest_owned_runner_and_skips_recorded_orphans() {
+        let now = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 100);
+        queue.observe_pressure(now, Some(pressure(130, PressureLevel::Normal)));
+        let mut clients = [1, 2, 3, 4].map(|id| request(&mut queue, id, 1, now));
+        queue.admit(now);
+        for (id, client) in (1..=4).zip(&mut clients) {
+            assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
+            queue.started(
+                id,
+                100 + i32::try_from(id).expect("fixture group"),
+                GroupControl::Cliff,
+            );
+        }
+        queue.disconnected(1, now);
+        queue.disconnected(4, now);
+        queue.observe_cliff(now, Some(near_cliff()));
+        queue.advance_control(now);
+        let serial = prepared(&mut clients[2]);
+        queue.group_ready(3, serial);
+        queue.advance_control(now);
+        assert!(matches!(
+            clients[2].try_recv(),
+            Ok(DaemonMessage::CliffKill { .. })
+        ));
+        queue.group_controlled(3, serial, true, now);
+        queue.done(3, 0, now);
+        let next = now + Duration::from_secs(10);
+        queue.observe_cliff(next, Some(near_cliff()));
+        queue.advance_control(next);
+        assert!(
+            queue.cliff_has_no_victim(),
+            "only the oldest owned runner remains"
+        );
+        for client in &mut clients {
+            assert!(client.try_recv().is_err());
+        }
+        for job in queue
+            .status(next)
+            .iter()
+            .filter(|job| job.id == 1 || job.id == 4)
+        {
+            assert_eq!(job.state, State::Orphan);
+            assert_eq!(job.reservation, 1);
+        }
+        let measured = queue.jobs_to_measure();
+        assert!(measured.contains(&(1, 101)) && measured.contains(&(4, 104)));
     }
 
     #[test]
