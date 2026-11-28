@@ -1456,8 +1456,10 @@ fn orphan_and_lingering_groups_keep_reservations_until_their_processes_exit() {
                 "--",
                 "/usr/bin/perl",
                 "-e",
-                "defined(my $pid = fork()) or die; if ($pid) { exit 42 } \
-                 close STDOUT; close STDERR; scalar <STDIN>;",
+                concat!(
+                    "defined(my $pid = fork()) or die; if ($pid) { exit 42 } ",
+                    "close STDOUT; close STDERR; scalar <STDIN>;"
+                ),
             ]))
         };
         let mut input = job
