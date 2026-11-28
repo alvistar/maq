@@ -3,11 +3,18 @@ name = "maq"
 version = "0.1.0"
 edition = "2024"
 description = "Memory-aware queue for long commands on one Mac"
-repository = "https://github.com/alvistar/maq"
+repository = "https://github.com/alvistar/maq.git"
+homepage = "https://github.com/alvistar/maq"
 license = "MIT"
 publish = false
 
+[package.metadata.dist]
+dist = true
+
 [dependencies]
+
+[profile.dist]
+inherits = "release"
 
 [lints.rust]
 unsafe_code = "forbid" # drop when the libc calls land; then add Miri to CI
