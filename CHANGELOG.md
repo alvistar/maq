@@ -10,3 +10,9 @@ and maq uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Apple Silicon release packaging and Homebrew formula generation.
+- The release workflow checks the pushed tag and Cargo version against `VERSION` before planning. Matching publication retries are safe, and an older retry cannot downgrade the Homebrew tap.
+- `maq run` waits for a memory-budget grant from the local daemon, forwards signals, and returns the command's exit code. `maq status` lists queue jobs and their reservations in text or JSON.
+- Admission accounts for measured job footprints and pauses new grants while the pressure gate is closed. `maq status` shows footprints, JSON status includes CPU seconds, and `maq run` reports peaks above the memory request. The daemon logs memory pressure and changes in the cliff counters on each tick.
+- Under memory pressure, the brake freezes the newest eligible queue job and holds its reservation. Frozen jobs with connected owners resume in start order before admission, with a longer calm period after repeated freezes. Signals sent to `maq run` thaw a frozen command so it can exit.
+- Near the compressor or swap cliff, maq kills one eligible queue job with a live owner and protects the oldest running job with a live owner. Maq retries at the head of the queue after the process group exits. A second cliff kill exits 137.
+- Maq restores running and waiting jobs after a daemon restart, preserves queue order, and reserves memory for process groups that are still alive. `maq service` installs and uninstalls a user LaunchAgent. The daemon reads `config.toml` at startup and accepts the previous wire protocol.

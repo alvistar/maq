@@ -57,6 +57,12 @@ Connected jobs continue. Losing an owner
 after authorization can leave an unresolved freeze until the group is gone or
 restart reconciliation recovers its owner.
 
+The owner accepted a remaining gap for the integration PR on 2026-11-28. A
+paused client can keep its socket open after authorization, so disconnect
+reconciliation cannot help. A daemon-side timeout alone would let the
+resumed client apply an old authorization. Resolve the delivery contract
+before the first release. [Issue #7](https://github.com/alvistar/maq/issues/7)
+
 ### Confirmation
 
 The fake-clock tests check acknowledged state changes from the Queue. The

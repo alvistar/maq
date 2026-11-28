@@ -29,7 +29,7 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - First Homebrew release after `maq run` works and the owner configures tap access. [spec]
 
 **Known issues:**
-- None known.
+- A paused job wrapper can stall brake and cliff actions while its socket stays open. This blocks the first release. [code]
 
 ## Related
 

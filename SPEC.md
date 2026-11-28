@@ -50,7 +50,7 @@ per command: `--mem 12G -- ./rules.sh -j 3` declares the sum of what the script 
 `MAQ_JOB` set, or `CI=true`, runs the command directly, without the daemon.
 
 **Daemon down.** `maq run` retries the socket for 30 s, then exits 125 with
-`maq: daemon not running, run maq service install`. It never runs a command without a grant.
+`maq: daemon did not respond, run maq service install`. It never runs a command without a grant.
 
 **Priority.** If config `nice` > 0, `maq run` applies `setpriority` to the command before exec. Default 0
 (no change). No `taskpolicy`. ([CPU…](https://github.com/alvistar/guardrails/issues/21))
@@ -253,6 +253,10 @@ The daemon selects groups by the order in which their starts were recorded. With
 client the brake cannot establish group identity at delivery. It skips that group, keeps any
 freeze reservation while the group lives and continues servicing connected jobs. A reconnecting
 owner thaws its group before redeclaring it.
+
+An authorized action waits for the owning client to acknowledge it. If that client is
+paused with its socket open, further brake and cliff actions wait until it responds or
+disconnects. A pending freeze or resume also delays new grants.
 
 - **Freeze**: when the 5 s average of nc/c < 1.0, SIGSTOP the newest running job's process group. At
   least 20 s between two freezes. Repeat while the condition holds, until only the oldest runs. When the

@@ -27,7 +27,7 @@ stale_after: 2027-02-28
 - Unmeasured numbers to tune after v1 runs: the cliff margin in seconds, whether 90 % compressor ratio is early enough, the 1.25 / 10 s gate and resume values ([cliff signal](https://github.com/alvistar/guardrails/issues/18), [brake parameters](https://github.com/alvistar/guardrails/issues/19)).
 
 **Known issues:**
-- None known.
+- On 2026-11-28, the integration review traced an authorized action waiting on a paused wrapper with its socket still open. Other brake and cliff actions wait, and a pending freeze or resume also delays grants. Socket closure triggers reconciliation. The owner accepted this for the integration PR and made a bounded authorization contract a first-release blocker. [Issue #7](https://github.com/alvistar/maq/issues/7)
 
 ## Related
 
