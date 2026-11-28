@@ -1,0 +1,68 @@
+default_install_hook_types: [pre-commit]
+repos:
+  - repo: builtin
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+      - id: check-merge-conflict
+      - id: check-added-large-files
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: detect-private-key
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.52.2
+    hooks: [{ id: typos }]
+  - repo: https://github.com/betterleaks/betterleaks
+    rev: v1.10.1
+    hooks: [{ id: betterleaks }]
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks: [{ id: actionlint }]
+  - repo: https://github.com/editorconfig-checker/editorconfig-checker.python
+    rev: 3.11.1
+    hooks: [{ id: editorconfig-checker, stages: [manual] }]
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets --locked -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+        stages: [manual]
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --workspace --locked
+        language: system
+        types: [rust]
+        pass_filenames: false
+        stages: [manual]
+      - id: cargo-deny
+        name: cargo deny
+        entry: cargo deny check
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [manual]
+      - id: cargo-machete
+        name: cargo machete
+        entry: cargo machete
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [manual]
+      - id: osv-scanner
+        name: osv-scanner
+        entry: osv-scanner scan source -r .
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [manual]

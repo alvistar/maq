@@ -1,0 +1,18 @@
+[package]
+name = "maq"
+version = "0.1.0"
+edition = "2024"
+description = "Memory-aware queue for long commands on one Mac"
+repository = "https://github.com/alvistar/maq"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid" # drop when the libc calls land; then add Miri to CI
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+todo = "warn"
+dbg_macro = "warn"
