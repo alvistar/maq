@@ -946,6 +946,8 @@ fn print_job(output: &mut impl Write, job: &JobStatus) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
     #[tokio::test]
     async fn wrapper_signal_cancels_a_cliff_victim_with_a_live_leader() {
         let (socket, _peer) = UnixStream::pair().expect("socket pair");
@@ -1047,13 +1049,14 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_waiting_redeclaration_times_out_if_the_peer_does_not_accept_it() {
         let directory = tempfile::tempdir_in("/tmp").expect("temporary socket directory");
         let path = directory.path().join("test.sock");
         let listener = tokio::net::UnixListener::bind(&path).expect("fake daemon");
         let argv = [OsString::from("/bin/true")];
         let client = run(&path, Some(1), &argv);
+        tokio::pin!(client);
         let fake_daemon = async {
             for recovering in [false, true] {
                 let (mut socket, _) = listener.accept().await.expect("client");
@@ -1076,23 +1079,27 @@ mod tests {
                     .expect("declaration");
                 if recovering {
                     assert!(matches!(message, ClientMessage::Redeclare(_)));
-                    std::future::pending::<()>().await;
-                } else {
-                    assert!(matches!(message, ClientMessage::Request(_)));
+                    return socket;
                 }
+                assert!(matches!(message, ClientMessage::Request(_)));
             }
+            unreachable!("fixture must observe a redeclaration");
         };
-        let outcome = time::timeout(DAEMON_RETRY + Duration::from_secs(1), async {
-            tokio::select! { result = client => result, () = fake_daemon => unreachable!() }
-        })
-        .await
-        .expect("client owns the recovery deadline")
-        .expect_err("unaccepted redeclaration");
+        let _stalled_peer = tokio::select! {
+            result = &mut client => panic!("client returned before redeclaring: {result:?}"),
+            peer = time::timeout(IO_TIMEOUT, fake_daemon) => peer.expect("recovery handshake"),
+        };
+        // The socket handshake has finished. Only the client deadline needs virtual time.
+        time::pause();
+        let outcome = time::timeout(DAEMON_RETRY + Duration::from_secs(1), client)
+            .await
+            .expect("client owns the recovery deadline")
+            .expect_err("unaccepted redeclaration");
         assert_eq!(outcome.kind(), io::ErrorKind::TimedOut);
         assert!(outcome.to_string().contains("run maq service install"));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_running_redeclaration_times_out_without_interrupting_its_command() {
         let directory = tempfile::tempdir_in("/tmp").expect("temporary socket directory");
         let path = directory.path().join("test.sock");
@@ -1140,9 +1147,10 @@ mod tests {
             &path,
             (&request, None),
         );
+        tokio::pin!(client);
         let fake_daemon = async {
-            let (mut socket, _) = listener.accept().await.expect("reconnecting client");
-            let (read, mut writer) = socket.split();
+            let (socket, _) = listener.accept().await.expect("reconnecting client");
+            let (read, mut writer) = socket.into_split();
             let mut reader = BufReader::new(read);
             let mut frame = Frame::default();
             let hello: ClientMessage = frame
@@ -1162,23 +1170,28 @@ mod tests {
             assert!(
                 matches!(message, ClientMessage::Redeclare(declaration) if declaration.pgid == Some(pgid))
             );
-            let end: Option<ClientMessage> = time::timeout(
-                DAEMON_RETRY + Duration::from_secs(1),
-                frame.read(&mut reader),
-            )
-            .await
-            .expect("client closes the stalled recovery")
-            .expect("close stalled session");
-            assert!(end.is_none());
-            assert!(!ffi::child_has_exited(pgid).expect("check running command"));
+            (reader, writer, frame)
         };
-        let ((), (status, _)) = tokio::join!(
-            async {
-                fake_daemon.await;
-                drop(input);
+        let (mut reader, _writer, mut frame) = tokio::select! {
+            _ = &mut client => panic!("command exited before redeclaring"),
+            peer = time::timeout(IO_TIMEOUT, fake_daemon) => peer.expect("recovery handshake"),
+        };
+        // Resume real time before waiting for the kernel to report EOF.
+        time::pause();
+        time::advance(DAEMON_RETRY).await;
+        time::resume();
+        let end: Option<ClientMessage> = tokio::select! {
+            _ = &mut client => panic!("command exited during stalled recovery"),
+            end = time::timeout(IO_TIMEOUT, frame.read(&mut reader)) => {
+                end.expect("client closes the stalled recovery").expect("close stalled session")
             },
-            client
-        );
+        };
+        assert!(end.is_none());
+        assert!(!ffi::child_has_exited(pgid).expect("check running command"));
+        drop(input);
+        let (status, _) = time::timeout(IO_TIMEOUT, client)
+            .await
+            .expect("command exits after stdin closes");
         assert!(matches!(status, AttemptStatus::Exited(0)));
     }
 
@@ -1199,7 +1212,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn heartbeat_runs_every_minute_until_grant() {
         let (socket, mut peer) = UnixStream::pair().expect("socket pair");
         let (reader, writer) = socket.into_split();
@@ -1226,52 +1239,64 @@ mod tests {
             },
         );
         let daemon = async {
-            protocol::send(
-                &mut peer,
-                &DaemonMessage::State {
-                    state: State::Waiting,
-                    reason: Reason::Head,
-                    position: 2,
-                    need: 1,
-                    free: 1,
-                },
-            )
-            .await
-            .expect("wait state");
-            assert_eq!(
-                emitted.recv().await.as_deref(),
-                Some("waiting behind the head")
-            );
-            protocol::send(
-                &mut peer,
-                &DaemonMessage::State {
-                    state: State::Waiting,
-                    reason: Reason::Head,
-                    position: 2,
-                    need: 1,
-                    free: 0,
-                },
-            )
-            .await
-            .expect("budget changes while the head still blocks");
-            assert_eq!(
-                emitted.recv().await.as_deref(),
-                Some("still waiting: 60s elapsed, position 2")
-            );
-            assert_eq!(
-                emitted.recv().await.as_deref(),
-                Some("still waiting: 120s elapsed, position 2")
-            );
-            protocol::send(&mut peer, &DaemonMessage::Grant { id: 1, nice: 0 })
+            time::timeout(IO_TIMEOUT, async {
+                protocol::send(
+                    &mut peer,
+                    &DaemonMessage::State {
+                        state: State::Waiting,
+                        reason: Reason::Head,
+                        position: 2,
+                        need: 1,
+                        free: 1,
+                    },
+                )
                 .await
-                .expect("grant");
-            assert_eq!(emitted.recv().await.as_deref(), Some("granted"));
+                .expect("wait state");
+                assert_eq!(
+                    emitted.recv().await.as_deref(),
+                    Some("waiting behind the head")
+                );
+            })
+            .await
+            .expect("client reports the wait state");
+
+            time::pause();
+            time::timeout(2 * HEARTBEAT + IO_TIMEOUT, async {
+                assert_eq!(
+                    emitted.recv().await.as_deref(),
+                    Some("still waiting: 60s elapsed, position 2")
+                );
+                assert_eq!(
+                    emitted.recv().await.as_deref(),
+                    Some("still waiting: 120s elapsed, position 2")
+                );
+            })
+            .await
+            .expect("client reports two heartbeats");
+            time::resume();
+
+            time::timeout(IO_TIMEOUT, async {
+                protocol::send(
+                    &mut peer,
+                    &DaemonMessage::State {
+                        state: State::Waiting,
+                        reason: Reason::Head,
+                        position: 2,
+                        need: 1,
+                        free: 0,
+                    },
+                )
+                .await
+                .expect("budget changes while the head still blocks");
+                protocol::send(&mut peer, &DaemonMessage::Grant { id: 1, nice: 0 })
+                    .await
+                    .expect("grant");
+                assert_eq!(emitted.recv().await.as_deref(), Some("granted"));
+            })
+            .await
+            .expect("client reports the grant");
         };
-        let (result, ()) = time::timeout(Duration::from_secs(125), async {
-            tokio::join!(wait, daemon)
-        })
-        .await
-        .expect("two heartbeats and a grant");
+        let (result, ()) = tokio::join!(wait, daemon);
         assert!(matches!(result, Ok(WaitResult::Grant { id: 1, nice: 0 })));
     }
 }
