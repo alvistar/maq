@@ -10,7 +10,10 @@ tags:
 - compressor
 - swap
 sources: []
-code_refs: []
+code_refs:
+- src/ffi.rs
+- src/daemon.rs
+- tests/run_daemon.rs
 last_updated: 2026-11-28
 stale_after: 2027-05-28
 ---
@@ -32,9 +35,24 @@ Every maq decision rests on a few XNU counters whose meaning is easy to get wron
 - RSS misses a JVM's real peak: use footprint.
 - The `footprint` tool costs about 26 ms per call: use `proc_pid_rusage`.
 - The pressure level is not a cliff signal: it ignores swap.
+- Darwin's `host_statistics64` free count already includes speculative pages. The `vm_stat`
+  displayed free count excludes them, so add speculative pages only on the `vm_stat` side.
+- Convert the `proc_pid_rusage` CPU times using the Mach timebase. Raw Mach ticks understate
+  elapsed CPU seconds on Apple Silicon.
+- `getpgid` omits unreaped children. The BSD short info flavor of `proc_pidinfo` verifies their
+  group membership so their CPU time still contributes while their footprint does not.
 
 ## Verify
-[VERIFY AFTER FIRST IMPLEMENTATION]: compare maq's nc/c with `vm_stat` page counts during a load.
+Start a development daemon on a short private `MAQ_SOCKET` and watch its stderr as a job runs.
+Pair each `maq: pressure` line with an immediate one-shot `vm_stat`. Divide the sum of its free,
+active, inactive and speculative pages by “Pages occupied by compressor”. Compare the page counts
+and the ratio. The two reads are separate and can differ as other processes run. A zero compressor
+count yields an infinite ratio.
+
+On 2026-11-28 an Apple Silicon Mac running macOS 26.6.2 held a 384 MiB allocation for 8 seconds
+through `maq run`. Ten paired reads before and during the load differed by at most 0.023% in nc/c.
+One loaded pair was 10.100728 from maq and 10.100617 from `vm_stat`. This check needs a running job
+and a live Mac, with no need to drive it into pressure.
 
 ## Debug
 Admission stays closed while memory looks free → check nc/c, not the level.

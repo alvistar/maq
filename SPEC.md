@@ -21,13 +21,15 @@ Memory budget, Pressure gate, Brake, Cliff, Orphan).
 
 ## 2. What maq promises
 
-1. It starts no job while the pressure gate is closed.
-2. It starts no job whose memory request does not fit the free part of the memory budget.
+1. It grants no job while the pressure gate is closed.
+2. It grants no job whose memory request does not fit the free part of the memory budget.
 3. It never freezes or kills a process started outside the queue, and never the oldest running job.
 4. It kills a job only at the cliff, at most twice per command.
 
-Swap stays possible when processes outside the queue cause it, or when one queue job grows past its
-request. ([macOS go or no-go for dynamic slots](https://github.com/alvistar/guardrails/issues/7))
+Admission is decided when the daemon issues the Grant. The caller can spawn the command after the
+next pressure sample, using the Grant it already holds. Swap stays possible when processes outside
+the queue cause it or when a queue job grows past its request after a Grant. The brake (§10) responds
+when that growth causes memory pressure. ([macOS go or no-go for dynamic slots](https://github.com/alvistar/guardrails/issues/7))
 
 ## 3. Commands
 
@@ -57,7 +59,8 @@ per command: `--mem 12G -- ./rules.sh -j 3` declares the sum of what the script 
 Lists the queue: id, state (`waiting`, `running`, `frozen`, `orphan`), memory request, reservation,
 current footprint, wait time in milliseconds, attempt, cwd, command. A granted job holds its
 reservation while it waits to report `started`. `--json` gives the same fields plus `cpu_seconds`
-(user + system time summed over the job's process group, evidence only).
+(user + system time summed over the job's process group, evidence only). If the most recent read
+failed, the job keeps its last reservation and the current footprint and CPU time are unavailable.
 
 ### `maq service install | uninstall`
 
@@ -84,9 +87,13 @@ A clash with the command's own codes is accepted; every maq line on stderr start
 
 **stderr lines.** One line at each state change with its reason: waiting for memory
 (`maq: waiting for memory: need 6G, 2G free in budget`), waiting for the pressure gate, waiting behind
-the head; granted; frozen; resumed; killed at the cliff; requeued. While waiting or frozen, one heartbeat
+the head, or waiting for job measurements after a read fails; granted; frozen; resumed; killed at the
+cliff; requeued. While waiting or frozen, one heartbeat
 every 60 s (elapsed time, position). Nothing while running normally. At the end, when it applies:
-`maq: peak X > request Y`.
+`maq: peak X > request Y`. The reported peak is the highest sampled process-group footprint or
+the command's kernel-recorded lifetime footprint peak, whichever is greater. The warning is best
+effort if the daemon is paused or otherwise misses the client's completion deadline. In that case
+the client uses the command's lifetime peak when available.
 ([Wire protocol…](https://github.com/alvistar/guardrails/issues/20))
 
 ## 5. Signals in `maq run`
@@ -127,6 +134,7 @@ Daemon → client:
 | `accepted` | `mem` (the resolved request in bytes) |
 | `state` | `state`, `reason`, `position`, `need`, `free` (drives the `maq:` lines) |
 | `grant` | `id` (the job id for `MAQ_JOB`), `nice` (the configured priority adjustment) |
+| `finished` | `peak` (the highest sampled group footprint or the peak reported in `done`) |
 | `status` | `jobs` (entries from the queue snapshot, in display order) |
 | `status_end` | — |
 | `refused` | `message` |
@@ -159,10 +167,13 @@ Each tick reads:
 - **Pressure level**: `kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical).
 - **Footprint per job**: `proc_listpids` filtered by each job's pgid, `proc_pid_rusage` →
   `ri_phys_footprint` summed (and `ri_user_time + ri_system_time` for `cpu_seconds`). Only queue jobs;
-  no scan of other processes.
+  no scan of other processes. A process running under another UID is unavailable to the daemon's
+  counter reader. Status marks the job's footprint and CPU time unavailable, and admission waits for
+  a readable sample or for the job to finish.
 - **Cliff counters**: `vm.compressor.segment.total` / `.limit`,
   `vm.compressor_segment_pages_compressed` / `_limit`, `vm.swapusage`, free disk on `/System/Volumes/VM`.
-  The daemon logs their deltas so the margin in seconds can be tuned later.
+  The daemon logs their deltas so the margin in seconds can be tuned later. If the log sink stalls,
+  admission keeps running and the next report identifies the gap covered by its delta.
 
 ([Admission parameters…](https://github.com/alvistar/guardrails/issues/17),
 [cliff signal](https://github.com/alvistar/guardrails/issues/18))
@@ -170,7 +181,9 @@ Each tick reads:
 ## 9. Admission
 
 - **Reservation** of a job = max(memory request, current footprint) while running; a frozen job keeps
-  its reservation. The sum of reservations never exceeds the **memory budget**.
+  its reservation. A grant never takes the sum of reservations over the **memory budget**. A running
+  job can grow past that budget after its grant. The daemon issues no further grants, including
+  zero-byte requests, while measured reservations exceed the budget.
 - **Memory budget**: `budget`, default 50 % of physical RAM (24 GiB on 48 GiB); an absolute value
   overrides.
 - **Pressure gate**: closes when nc/c < 1.0; reopens when nc/c > 1.25 for 10 s; always closed at

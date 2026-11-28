@@ -3,6 +3,7 @@ mod client;
 mod config;
 mod daemon;
 mod ffi;
+mod measurement;
 mod protocol;
 mod queue;
 

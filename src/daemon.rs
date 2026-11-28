@@ -1,7 +1,9 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Instant, SystemTime};
 
 use tokio::io::BufReader;
@@ -9,9 +11,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 
+use crate::cli::diagnostic;
 use crate::client::Signals;
 use crate::config::Config;
 use crate::ffi;
+use crate::measurement::{CliffCounters, CounterReader};
 use crate::protocol::{self, ClientMessage, DaemonMessage, Frame, VERSION};
 use crate::queue::{JobId, Queue, Replies};
 
@@ -21,6 +25,12 @@ enum Event {
 }
 
 struct SocketFile(PathBuf);
+
+struct TickLog {
+    sink: SyncSender<String>,
+    previous_cliff: Option<CliffCounters>,
+    skipped: usize,
+}
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
@@ -69,6 +79,21 @@ async fn serve(
     let mut next_id = 1u64;
     let mut tick = time::interval(queue.config().tick);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let counters = ffi::MacCounters;
+    // A slow or undrained diagnostics sink must not stop the queue owner.
+    let (sink, output) = sync_channel::<String>(8);
+    let mut log = TickLog {
+        sink,
+        previous_cliff: None,
+        skipped: 0,
+    };
+    std::thread::Builder::new()
+        .name("maq diagnostics".into())
+        .spawn(move || {
+            for message in output {
+                diagnostic(message);
+            }
+        })?;
     let mut accept_after = time::Instant::now();
     loop {
         tokio::select! {
@@ -104,7 +129,10 @@ async fn serve(
                         queue.request(id, request, replies, now());
                     }
                     Event::Message(id, ClientMessage::Started { pgid }, _) => queue.started(id, pgid),
-                    Event::Message(id, ClientMessage::Done { .. }, _) => queue.done(id),
+                    Event::Message(id, ClientMessage::Done { peak, .. }, replies) => {
+                        let peak = queue.done(id, peak);
+                        let _ = replies.try_send(DaemonMessage::Finished { peak });
+                    }
                     Event::Message(_, ClientMessage::Status, replies) => {
                         let _ = replies.try_send(DaemonMessage::Status { jobs: queue.status(now()) });
                     }
@@ -114,9 +142,65 @@ async fn serve(
             }
             _ = tick.tick() => {
                 queue.reap_orphans(ffi::group_exists);
+                sample_tick(&mut queue, &counters, &mut log, now());
                 queue.admit(now());
             }
         }
+    }
+}
+
+fn sample_tick(
+    queue: &mut Queue,
+    counters: &impl CounterReader,
+    log: &mut TickLog,
+    now: SystemTime,
+) {
+    let mut messages = String::new();
+    if log.skipped > 0 {
+        let _ = writeln!(
+            messages,
+            "skipped {} tick report(s) while the log sink was backed up",
+            log.skipped
+        );
+    }
+    let pressure = match counters.pressure() {
+        Ok(pressure) => {
+            let ratio = pressure.ratio();
+            let _ = writeln!(
+                messages,
+                "pressure nc/c={ratio:.6} nc_pages={} compressor_pages={} level={:?}",
+                pressure.noncompressed_pages, pressure.compressor_pages, pressure.level
+            );
+            Some(pressure)
+        }
+        Err(error) => {
+            let _ = writeln!(messages, "could not read memory pressure: {error}");
+            None
+        }
+    };
+    queue.observe_pressure(now, pressure);
+    for (id, pgid) in queue.jobs_to_measure() {
+        let usage = counters.job_usage(pgid).inspect_err(|error| {
+            let _ = writeln!(messages, "could not measure pgid {pgid}: {error}");
+        });
+        queue.record_usage(id, usage.ok());
+    }
+    let cliff = match counters.cliff() {
+        Ok(current) => {
+            let delta = log.previous_cliff.map(|previous| current.delta(previous));
+            let _ = writeln!(messages, "cliff counters={current:?} delta={delta:?}");
+            Some(current)
+        }
+        Err(error) => {
+            let _ = writeln!(messages, "could not read cliff counters: {error}");
+            None
+        }
+    };
+    if log.sink.try_send(messages).is_ok() {
+        log.previous_cliff = cliff;
+        log.skipped = 0;
+    } else {
+        log.skipped = log.skipped.saturating_add(1);
     }
 }
 
@@ -168,7 +252,8 @@ async fn session(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_daemon_user;
+    use super::*;
+    use crate::measurement::{JobUsage, Pressure};
 
     #[test]
     fn daemon_requires_a_nonroot_uid() {
@@ -179,5 +264,54 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn cliff_delta_spans_dropped_reports_when_the_log_recovers() {
+        struct Counters(u64);
+        impl CounterReader for Counters {
+            fn pressure(&self) -> io::Result<Pressure> {
+                Err(io::Error::other("no pressure sample"))
+            }
+            fn job_usage(&self, _pgid: i32) -> io::Result<JobUsage> {
+                unreachable!("no jobs to measure")
+            }
+            fn cliff(&self) -> io::Result<CliffCounters> {
+                Ok(CliffCounters {
+                    segments: self.0,
+                    segment_limit: 1000,
+                    compressed_pages: 1,
+                    compressed_page_limit: 2,
+                    swap_total_bytes: 100,
+                    swap_used_bytes: 10,
+                    swap_free_bytes: 90,
+                    vm_disk_free_bytes: 90,
+                })
+            }
+        }
+
+        let now = SystemTime::UNIX_EPOCH;
+        let mut queue = Queue::new(Config::default(), 100);
+        let (sink, output) = sync_channel(1);
+        let mut log = TickLog {
+            sink,
+            previous_cliff: None,
+            skipped: 0,
+        };
+        sample_tick(&mut queue, &Counters(100), &mut log, now);
+        sample_tick(&mut queue, &Counters(101), &mut log, now);
+        assert!(
+            output
+                .try_recv()
+                .expect("first report")
+                .contains("delta=None")
+        );
+        sample_tick(&mut queue, &Counters(105), &mut log, now);
+        let next = output.try_recv().expect("next report");
+        assert!(
+            next.contains("delta=Some(CliffCounters { segments: 5,"),
+            "{next}"
+        );
+        assert!(next.contains("skipped 1 tick report"), "{next}");
     }
 }

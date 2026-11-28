@@ -45,6 +45,8 @@ pub(crate) enum State {
 pub(crate) enum Reason {
     Memory,
     Head,
+    Pressure,
+    Measurement,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,6 +68,9 @@ pub(crate) enum DaemonMessage {
     Grant {
         id: u64,
         nice: u8,
+    },
+    Finished {
+        peak: u64,
     },
     Status {
         jobs: Vec<JobStatus>,
