@@ -1,0 +1,250 @@
+# maq v1 — specification
+
+`maq` (memory-aware queuer) is one machine-wide queue for long commands on one Mac. Many coding agents
+start their tests, model checks and builds through it; it starts each one when its declared memory fits a
+fixed memory budget and the Mac is not under memory pressure, freezes the newest jobs when pressure rises,
+and kills one of its own jobs only at the cliff. `q` in `alvistar/guardrails` is its thin client.
+
+Every decision below comes from the wayfinder map
+[Wayfinder: memory-based admission behind q on macOS](https://github.com/alvistar/guardrails/issues/3);
+each section names the ticket that holds the reasons and the rejected options. Terms follow
+`GLOSSARY.md` (Queue, Admission, Grant, Memory request, Reservation,
+Memory budget, Pressure gate, Brake, Cliff, Orphan).
+
+## 1. Scope
+
+- **In:** the `maq` binary (daemon, `maq run`, `maq status`, `maq service`), its config, its Homebrew
+  release; the `q` client's new form in `alvistar/guardrails`.
+- **Platform:** macOS on Apple Silicon only (`aarch64-apple-darwin`). No Linux build.
+- **Out:** installing maq from `q-setup` and moving machines off pueue (own effort); Linux (CI runs
+  commands directly); any CPU limit; any per-process-tree memory cap (macOS has none).
+
+## 2. What maq promises
+
+1. It starts no job while the pressure gate is closed.
+2. It starts no job whose memory request does not fit the free part of the memory budget.
+3. It never freezes or kills a process started outside the queue, and never the oldest running job.
+4. It kills a job only at the cliff, at most twice per command.
+
+Swap stays possible when processes outside the queue cause it, or when one queue job grows past its
+request. ([macOS go or no-go for dynamic slots](https://github.com/alvistar/guardrails/issues/7))
+
+## 3. Commands
+
+### `maq run [--mem <n>G|<n>M] -- <command> [args…]`
+
+1. Connects to the daemon, sends `hello` and `request`, waits for a **Grant**.
+2. On the grant, starts the command itself in a new process group, with the caller's cwd, environment,
+   TTY and separate stdout/stderr, and sends `started{pgid}`.
+3. Waits for the command and sends `done{exit, peak}`.
+
+`--mem`: binary units, suffix required (`6G` = 6 GiB, `512M` = 512 MiB); a bare number or other form
+exits 125. No flag: the daemon's default request (4G) and a `maq:` warning on stderr. One memory request
+per command: `--mem 12G -- ./rules.sh -j 3` declares the sum of what the script runs.
+([Memory request…](https://github.com/alvistar/guardrails/issues/15))
+
+**Nesting.** `maq run` sets `MAQ_JOB=<id>` in the command's environment. A `maq run` (or `q`) that finds
+`MAQ_JOB` set, or `CI=true`, runs the command directly, without the daemon.
+
+**Daemon down.** `maq run` retries the socket for 30 s, then exits 125 with
+`maq: daemon not running, run maq service install`. It never runs a command without a grant.
+
+**Priority.** If config `nice` > 0, `maq run` applies `setpriority` to the command before exec. Default 0
+(no change). No `taskpolicy`. ([CPU…](https://github.com/alvistar/guardrails/issues/21))
+
+### `maq status [--json]`
+
+Lists the queue: id, state (`waiting`, `running`, `frozen`, `orphan`), memory request, reservation,
+current footprint, wait time, attempt, cwd, command. `--json` gives the same fields plus `cpu_seconds`
+(user + system time summed over the job's process group, evidence only).
+
+### `maq service install | uninstall`
+
+`install` writes `~/Library/LaunchAgents/maq.plist` (label `maq`, `RunAtLoad`, `KeepAlive`, program
+`/opt/homebrew/bin/maq daemon`), loads it, and restarts the daemon if it runs. Idempotent; safe with jobs
+running (§7). `uninstall` unloads and removes the plist. Upgrade: `brew upgrade maq && maq service install`.
+([Daemon…](https://github.com/alvistar/guardrails/issues/16))
+
+### `maq daemon`
+
+The daemon itself, run by launchd as the user (never root).
+
+## 4. Exit codes and stderr of `maq run`
+
+| Code | Meaning |
+|---|---|
+| command's own | the command ended normally |
+| 125 | maq could not start the command: daemon down 30 s, invalid `--mem`, protocol version not accepted |
+| 126 / 127 | command not executable / not found |
+| 128+n | the command died of signal n, or `maq run` left the queue on signal n while waiting |
+| 137 | the command was killed at the cliff twice; last line `maq: killed at the cliff 2 times, not retrying` |
+
+A clash with the command's own codes is accepted; every maq line on stderr starts with `maq:`.
+
+**stderr lines.** One line at each state change with its reason: waiting for memory
+(`maq: waiting for memory: need 6G, 2G free in budget`), waiting for the pressure gate, waiting behind
+the head; granted; frozen; resumed; killed at the cliff; requeued. While waiting or frozen, one heartbeat
+every 60 s (elapsed time, position). Nothing while running normally. At the end, when it applies:
+`maq: peak X > request Y`.
+([Wire protocol…](https://github.com/alvistar/guardrails/issues/20))
+
+## 5. Signals in `maq run`
+
+For INT, TERM and HUP:
+
+- **Waiting** (also between attempts): send `cancel`, exit 128+n.
+- **Running:** forward the signal to the command's process group, wait, exit with the command's code.
+- **Frozen:** forward the signal, then SIGCONT so it is delivered; the daemon does not freeze a job that
+  is exiting.
+- **Second Ctrl-C** while the command exits: SIGKILL to the group.
+
+## 6. Wire protocol
+
+Unix socket `~/Library/Application Support/maq/maq.sock`, mode 0600, newline-delimited JSON, one object
+per line with a `type` field. The daemon checks the peer's uid with `getpeereid` and refuses others.
+
+Client → daemon:
+
+| type | fields |
+|---|---|
+| `hello` | `v` (integer protocol version) |
+| `request` | `mem` (bytes), `enqueued_at`, `cwd`, `argv`, `attempt`, `at_head` |
+| `started` | `pgid` |
+| `redeclare` | `pgid` (absent while waiting), `mem`, `enqueued_at`, `attempt` |
+| `done` | `exit`, `peak` |
+| `cancel` | — |
+
+Daemon → client:
+
+| type | fields |
+|---|---|
+| `welcome` | `v` |
+| `state` | `state`, `reason`, `position`, `need`, `free` (drives the `maq:` lines) |
+| `grant` | — |
+| `frozen` / `resumed` | — |
+| `cliff_kill` | `attempt` |
+
+After `cliff_kill`, `maq run` waits for the group to exit, then sends a new `request` with
+`at_head: true` and `attempt: 2`. After a second `cliff_kill` it exits 137.
+
+**Versions.** The daemon accepts its own version N and N−1, so clients started before an upgrade can
+re-declare their jobs. Any other version: the client exits 125 with `run maq service install`.
+
+**Orphan.** If the socket drops without `done` while the daemon runs, the job becomes an **Orphan**: it
+keeps its reservation while its process group has processes; the brake and the cliff treat it like any
+job; nobody requeues it.
+
+## 7. Restart without a state file
+
+The daemon keeps no state on disk. When the socket drops, each `maq run` reconnects (30 s retry) and
+sends `redeclare`. A freshly started daemon waits `restart_wait` (5 s) before any new admission; waiting
+jobs keep their place by `enqueued_at`. Accepted gap: a command whose `maq run` died with SIGKILL during
+the restart runs on unseen.
+
+## 8. Measurement (one tick per second)
+
+Each tick reads:
+
+- **nc/c**: non-compressed available pages over pages held by the compressor, from `host_statistics64`
+  (the ratio behind macOS's own pressure thresholds: warning at < 1.0, pressure swap at < 0.67).
+- **Pressure level**: `kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical).
+- **Footprint per job**: `proc_listpids` filtered by each job's pgid, `proc_pid_rusage` →
+  `ri_phys_footprint` summed (and `ri_user_time + ri_system_time` for `cpu_seconds`). Only queue jobs;
+  no scan of other processes.
+- **Cliff counters**: `vm.compressor.segment.total` / `.limit`,
+  `vm.compressor_segment_pages_compressed` / `_limit`, `vm.swapusage`, free disk on `/System/Volumes/VM`.
+  The daemon logs their deltas so the margin in seconds can be tuned later.
+
+([Admission parameters…](https://github.com/alvistar/guardrails/issues/17),
+[cliff signal](https://github.com/alvistar/guardrails/issues/18))
+
+## 9. Admission
+
+- **Reservation** of a job = max(memory request, current footprint) while running; a frozen job keeps
+  its reservation. The sum of reservations never exceeds the **memory budget**.
+- **Memory budget**: `budget`, default 50 % of physical RAM (24 GiB on 48 GiB); an absolute value
+  overrides.
+- **Pressure gate**: closes when nc/c < 1.0; reopens when nc/c > 1.25 for 10 s; always closed at
+  pressure level 4.
+- **Order.** Frozen jobs resume before any new admission. Then the head of the queue (oldest
+  `enqueued_at`, `at_head` requests first) starts if its request fits. A later job may start before the
+  head when its request fits, but only while the head has waited less than **T** (10 min); after T
+  nothing starts until the head fits.
+
+([Backend…](https://github.com/alvistar/guardrails/issues/11))
+
+## 10. Brake
+
+On queue jobs only (running and orphan), never the oldest running job.
+
+- **Freeze**: when the 5 s average of nc/c < 1.0, SIGSTOP the newest running job's process group. At
+  least 20 s between two freezes. Repeat while the condition holds, until only the oldest runs. When the
+  oldest runs alone, the brake does nothing.
+- **Resume**: when nc/c > 1.25 for the job's calm time (10 s), SIGCONT the oldest frozen job; one at a
+  time, at least 20 s between two resumes.
+- **Damping**: a job frozen again within 5 min of its resume doubles its calm time: 10, 20, 40, 80, at
+  most 160 s. The counter resets after 5 min running without a freeze.
+
+([Under memory pressure…](https://github.com/alvistar/guardrails/issues/9),
+[Brake parameters…](https://github.com/alvistar/guardrails/issues/19))
+
+## 11. Cliff
+
+**Cliff near** when any of:
+
+- a compressor ratio (segments or pages) ≥ 90 %;
+- free swap + free disk on `/System/Volumes/VM` < 8 GiB;
+- free swap < 256 MiB for more than 15 s with total swap not growing.
+
+**Victim**, in order: the frozen job that started most recently; else the newest running job, never the
+oldest; else nobody, and the daemon logs that the cliff comes from outside the queue. SIGKILL to the
+victim's process group, `cliff_kill` to its client. At least 10 s before the next kill is considered.
+`proc_setpcontrol` is not used in v1.
+
+## 12. Config
+
+`~/Library/Application Support/maq/config.toml`; every key optional, its default in the binary; read at
+daemon start (`maq service install` restarts it).
+
+| key | default |
+|---|---|
+| `budget` | `"50%"` (or an absolute `"24G"`) |
+| `default_request` | `"4G"` |
+| `head_pass_limit` (T) | `"10m"` |
+| `gate_close_ratio` | `1.0` |
+| `gate_open_ratio` | `1.25` |
+| `gate_open_calm` | `"10s"` |
+| `tick` | `"1s"` |
+| `restart_wait` | `"5s"` |
+| `freeze_avg_window` | `"5s"` |
+| `freeze_interval` | `"20s"` |
+| `resume_interval` | `"20s"` |
+| `damping_window` | `"5m"` |
+| `damping_max_calm` | `"160s"` |
+| `cliff_compressor_ratio` | `0.90` |
+| `cliff_swap_disk_min` | `"8G"` |
+| `cliff_stuck_swap_min` | `"256M"` |
+| `cliff_stuck_swap_for` | `"15s"` |
+| `cliff_kill_interval` | `"10s"` |
+| `max_attempts` | `2` |
+| `nice` | `0` |
+
+## 13. The `q` client (in `alvistar/guardrails`)
+
+`q [--mem N] -- <command>` calls `maq run`. The old form `q <group> -- <command>` ignores the group word,
+prints a `maq:`-style warning on stderr and runs with the default request. `CI=true` and nesting run
+directly. `skills/guardrails/recipes/queue.md` moves to the new form; it prescribes no tool-specific
+flags (no JVM settings). Wiring `q-setup` to install maq is out of scope.
+
+## 14. Release
+
+Repo `alvistar/maq`, public, Rust (`libc` crate for `proc_pid_rusage`, `sysctlbyname`,
+`host_statistics64`, `killpg`). `versioning` convention: `VERSION` at the root, Keep a Changelog,
+tag == VERSION gate. `dist` (cargo-dist) builds `aarch64-apple-darwin` and updates the formula in
+`alvistar/homebrew-tap`; the formula has no `service` block.
+
+## 15. Known unknowns (measure after v1 runs)
+
+- Margin in seconds between "cliff near" and the kernel acting; whether 90 % is early enough.
+- Whether gate and resume thresholds 1.25 / 10 s are right.
+- Real cap on swap files on macOS 26.

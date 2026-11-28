@@ -1,0 +1,29 @@
+---
+type: Reference
+title: state-evidence
+description: The evidence behind each line of state.md — dates, PRs, measurements, what was observed where, and what is still owed. Load when one state line matters to the task; never read it whole at session start.
+tags:
+- state
+- evidence
+- what is owed
+sources: []
+code_refs: []
+last_updated: 2026-11-28
+stale_after: 2027-02-28
+---
+
+# Project state — the evidence
+
+**Working:**
+- 2026-11-28: repository created with `SPEC.md`, prek hooks, the macOS CI job and this bundle; `src/main.rs` is the `cargo init` placeholder.
+
+**Not yet built:**
+- Every v1 item is specified in `SPEC.md` from the wayfinder map in `alvistar/guardrails` (issue 3, closed tickets 7–21). Owed before any line reaches [code]: the implementation issues split from the spec.
+- Unmeasured numbers to tune after v1 runs: the cliff margin in seconds, whether 90 % compressor ratio is early enough, the 1.25 / 10 s gate and resume values ([cliff signal](https://github.com/alvistar/guardrails/issues/18), [brake parameters](https://github.com/alvistar/guardrails/issues/19)).
+
+**Known issues:**
+- None known.
+
+## Related
+
+- [state](/project/state.md) — the one-line snapshot this file backs
