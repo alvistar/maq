@@ -40,7 +40,7 @@ The part that authorizes freezing the newest running queue job under memory pres
 _Avoid_: throttle, oomd
 
 **Profile**:
-A named set of the pressure gate's and the brake's thresholds, chosen for the whole daemon: `cautious`, `balanced` or `packed`.
+A named set of the memory budget and of the pressure gate's and the brake's thresholds, chosen for the whole daemon: `cautious`, `balanced` or `packed`.
 _Avoid_: mode, preset
 
 **Orphan**:

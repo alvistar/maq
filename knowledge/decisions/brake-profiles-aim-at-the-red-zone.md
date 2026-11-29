@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: Brake profiles aim at the red zone, not the yellow one
-description: The brake has a threshold of its own, apart from the pressure gate, and named profiles set both; the default, balanced, freezes when pressure-driven swap starts, so the Mac may work in yellow but should stay out of red.
+description: The brake has a threshold of its own, apart from the pressure gate, and named profiles set both with the memory budget; the default, balanced, freezes when pressure-driven swap starts, so the Mac may work in yellow but should stay out of red.
 status: stable
 date: 2026-11-29
 tags:
@@ -39,7 +39,9 @@ much as its ratio.
 ## Decision Outcome
 
 Chosen option: two thresholds and three profiles (`cautious`, `balanced`, `packed`), `balanced` by
-default, chosen with the `profile` key or `maq daemon --profile`. Admission stays cautious because
+default, chosen with the `profile` key or `maq daemon --profile`. Each profile also sets the memory
+budget: the second balanced load test showed a 50 % budget stopping admission with the Mac still green,
+so the budget grows with the profile and the gate and the brake do the protecting. Admission stays cautious because
 waiting costs little; the brake waits for the point where macOS starts pressure-driven swap. The
 values each profile sets are in the table `Profile::thresholds` returns and in `SPEC.md` §12.
 

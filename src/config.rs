@@ -36,6 +36,7 @@ pub(crate) enum Profile {
 }
 
 struct Thresholds {
+    budget_percent: u8,
     gate_close_ratio: f64,
     freeze_ratio: f64,
     freeze_avg_window: u32,
@@ -56,16 +57,19 @@ impl Profile {
     const fn thresholds(self) -> Thresholds {
         match self {
             Self::Cautious => Thresholds {
+                budget_percent: 50,
                 gate_close_ratio: 1.0,
                 freeze_ratio: 1.0,
                 freeze_avg_window: 5,
             },
             Self::Balanced => Thresholds {
+                budget_percent: 75,
                 gate_close_ratio: 1.0,
                 freeze_ratio: 0.67,
                 freeze_avg_window: 2,
             },
             Self::Packed => Thresholds {
+                budget_percent: 90,
                 gate_close_ratio: 0.8,
                 freeze_ratio: 0.6,
                 freeze_avg_window: 1,
@@ -122,7 +126,7 @@ impl Default for Config {
         let thresholds = Profile::default().thresholds();
         Self {
             profile: Profile::default(),
-            budget: Budget::Percent(50),
+            budget: Budget::Percent(thresholds.budget_percent),
             default_request: 4 * GIB,
             head_pass_limit: Duration::from_mins(10),
             gate_close_ratio: thresholds.gate_close_ratio,
@@ -183,6 +187,10 @@ impl Config {
         };
         let thresholds = profile.thresholds();
         for (key, value) in [
+            (
+                "budget",
+                toml::Value::String(format!("{}%", thresholds.budget_percent)),
+            ),
             (
                 "gate_close_ratio",
                 toml::Value::Float(thresholds.gate_close_ratio),
@@ -280,7 +288,7 @@ mod tests {
     #[test]
     fn omitted_keys_and_explicit_spec_defaults_resolve_to_the_same_config() {
         let defaults = r#"
-budget = "50%"
+budget = "75%"
 default_request = "4G"
 head_pass_limit = "10m"
 profile = "balanced"
@@ -309,8 +317,9 @@ nice = 0
         }
     }
 
-    fn thresholds(config: &Config) -> (f64, f64, Duration) {
+    fn thresholds(config: &Config) -> (u64, f64, f64, Duration) {
         (
+            config.budget.resolve(100),
             config.gate_close_ratio,
             config.freeze_ratio,
             config.freeze_avg_window,
@@ -321,15 +330,15 @@ nice = 0
     fn the_default_profile_is_balanced_and_brakes_below_the_admission_gate() {
         let config = Config::parse("", None).expect("valid config");
         assert_eq!(config.profile, Profile::Balanced);
-        assert_eq!(thresholds(&config), (1.0, 0.67, Duration::from_secs(2)));
+        assert_eq!(thresholds(&config), (75, 1.0, 0.67, Duration::from_secs(2)));
     }
 
     #[test]
     fn each_profile_sets_its_thresholds() {
         for (name, expected) in [
-            ("cautious", (1.0, 1.0, Duration::from_secs(5))),
-            ("balanced", (1.0, 0.67, Duration::from_secs(2))),
-            ("packed", (0.8, 0.6, Duration::from_secs(1))),
+            ("cautious", (50, 1.0, 1.0, Duration::from_secs(5))),
+            ("balanced", (75, 1.0, 0.67, Duration::from_secs(2))),
+            ("packed", (90, 0.8, 0.6, Duration::from_secs(1))),
         ] {
             let config = Config::parse(&format!("profile = \"{name}\""), None).expect(name);
             assert_eq!(thresholds(&config), expected, "{name}");
@@ -338,16 +347,22 @@ nice = 0
 
     #[test]
     fn an_explicit_key_overrides_the_profile_value() {
-        let config =
-            Config::parse("profile = \"packed\"\nfreeze_ratio = 0.55", None).expect("valid");
-        assert_eq!(thresholds(&config), (0.8, 0.55, Duration::from_secs(1)));
+        let config = Config::parse(
+            "profile = \"packed\"\nfreeze_ratio = 0.55\nbudget = \"24G\"",
+            None,
+        )
+        .expect("valid");
+        assert_eq!(
+            thresholds(&config),
+            (24 * GIB, 0.8, 0.55, Duration::from_secs(1))
+        );
     }
 
     #[test]
     fn the_command_line_profile_overrides_the_config_key() {
         let config = Config::parse("profile = \"packed\"", Some("cautious")).expect("valid config");
         assert_eq!(config.profile, Profile::Cautious);
-        assert_eq!(thresholds(&config), (1.0, 1.0, Duration::from_secs(5)));
+        assert_eq!(thresholds(&config), (50, 1.0, 1.0, Duration::from_secs(5)));
     }
 
     #[test]

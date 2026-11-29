@@ -116,7 +116,8 @@ fn budget_request() -> String {
         .trim()
         .parse()
         .expect("RAM in bytes");
-    format!("{}M", ram / (2 * 1024 * 1024))
+    // The default profile, balanced, sets the budget to 75 % of physical RAM.
+    format!("{}M", ram / (1024 * 1024) * 3 / 4)
 }
 
 fn hold_budget(daemon: &Daemon) -> Job {
