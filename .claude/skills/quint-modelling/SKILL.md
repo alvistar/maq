@@ -17,14 +17,20 @@ numbers (#n), scenario names and file names in the examples refer to that reposi
 - **Fast exhaustive check with tla-mc**, the explicit-state checker written in Rust: `scripts/tlamc.sh install`
   once per machine (needs cargo), then `scripts/tlamc.sh compile` once per model change and
   `scripts/tlamc.sh check` for each scenario and each rule turned off. It prints `holds`, `cex` or `error`
-  (see "Replay a trace and read the verdict"). Run the scripts from this skill's directory.
-- **tla-mc is the checker; TLC runs once by hand before a release.** tla-mc rewrites Apalache's TLA+
-  (`scripts/apa2tlamc.py`), and a fold whose result depends on the visiting order can differ from TLC.
-  Before a release, run the same rows once with `quint verify --backend=tlc` and compare verdicts and
-  distinct states; a divergence stops the release. On 2026-11-29 TLC checked about 0.5 million distinct
-  states a minute on maq's first model, where tla-mc checked 38 million in 60 s.
-- **Run the checks by hand, not in CI**, whenever the model or the code it governs changes, and record
-  the verdicts and distinct states next to the model.
+  (see "Replay a trace and read the verdict"). Run the scripts from this skill's directory. `compile` is
+  the conversion: `quint compile --target tlaplus` prints Apalache's TLA+, `scripts/unprime-inits.awk`
+  turns its init actions into initial predicates, and `scripts/apa2tlamc.py` rewrites what tla-mc
+  rejects (Apalache's `:=`, `ApaFoldSet`, `SetAsFun`). A model that uses another Apalache operator, such
+  as a fold over a list (`ApaFoldSeqLeft`), fails there: use a set, or extend the rewrite.
+- **Prefer tla-mc for the routine checks; consider one TLC run before a release.** On 2026-11-29 tla-mc
+  checked 38 million distinct states in 60 s on maq's first model, where TLC checked about 0.5 million a
+  minute. tla-mc is much younger (v0.3.0), though, and the module it reads has been rewritten from
+  Apalache's TLA+ (`scripts/apa2tlamc.py`): a fold whose result depends on the visiting order can differ
+  from TLC. So before a release it is worth running the same rows once with `quint verify
+  --backend=tlc` and comparing verdicts and distinct states; treat a divergence as a finding.
+- **Model checking can take long: keep it out of CI unless the repo asks for it.** Run the checks by
+  hand when the model or the code it governs changes, and record the verdicts and distinct states next
+  to the model.
 - **Quint's own trace** of a violation comes from `quint verify` or `quint run`, not from tla-mc.
 
 ## Rebuild the trace prefix
