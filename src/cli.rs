@@ -14,7 +14,9 @@ pub(crate) enum Action {
     Status {
         json: bool,
     },
-    Daemon,
+    Daemon {
+        profile: Option<String>,
+    },
     Service {
         install: bool,
     },
@@ -49,7 +51,16 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Act
             (Some(flag), None) if flag == "--json" => Ok(Action::Status { json: true }),
             _ => Err("usage: maq status [--json]"),
         },
-        Some("daemon") if args.next().is_none() => Ok(Action::Daemon),
+        Some("daemon") => match (args.next(), args.next(), args.next()) {
+            (None, None, None) => Ok(Action::Daemon { profile: None }),
+            (Some(flag), Some(name), None) if flag == "--profile" => name
+                .into_string()
+                .map(|name| Action::Daemon {
+                    profile: Some(name),
+                })
+                .map_err(|_| "--profile requires a profile name"),
+            _ => Err("usage: maq daemon [--profile cautious|balanced|packed]"),
+        },
         Some("service") => match (args.next(), args.next()) {
             (Some(operation), None) if operation == "install" => {
                 Ok(Action::Service { install: true })

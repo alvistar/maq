@@ -168,7 +168,7 @@ impl Brake {
                 .observed_since
                 .is_some_and(|first| elapsed(now, first, config.freeze_avg_window))
             && self.readings.iter().map(|(_, ratio)| ratio).sum::<f64>()
-                < config.gate_close_ratio
+                < config.freeze_ratio
                     * f64::from(u32::try_from(self.readings.len()).unwrap_or(u32::MAX))
     }
 }
@@ -1210,7 +1210,7 @@ mod tests {
 
     #[test]
     fn same_daemon_reconnect_replaces_a_record_with_a_clamped_enqueue_time() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         queue.start_recovery(now, 2);
         let mut declaration = running_declaration(201, 10000, 1);
@@ -1237,10 +1237,41 @@ mod tests {
     }
 
     #[test]
+    fn the_balanced_brake_leaves_the_yellow_zone_to_admission_and_freezes_below_its_own_ratio() {
+        let start = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 100);
+        queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
+        let mut oldest = request(&mut queue, 1, 1, start);
+        let mut newest = request(&mut queue, 2, 1, start);
+        queue.admit(start);
+        for client in [&mut oldest, &mut newest] {
+            assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
+        }
+        queue.started(1, 101, GroupControl::Brake);
+        queue.started(2, 102, GroupControl::Brake);
+        let mut frozen_at = None;
+        for seconds in 0..=14 {
+            let now = start + Duration::from_secs(seconds);
+            let ratio = if seconds <= 10 { 90 } else { 60 };
+            queue.observe_pressure(now, Some(pressure(ratio, PressureLevel::Warning)));
+            queue.advance_control(now);
+            assert!(oldest.try_recv().is_err(), "second {seconds}");
+            if newest.try_recv().is_ok() {
+                frozen_at.get_or_insert(seconds);
+            }
+        }
+        assert_eq!(
+            frozen_at,
+            Some(12),
+            "nc/c 0.90 only closes admission; two seconds at 0.60 freeze"
+        );
+    }
+
+    #[test]
     fn the_brake_waits_for_a_restored_jobs_first_measurement_before_freezing_it() {
         let config = Config {
             freeze_avg_window: Duration::from_secs(1),
-            ..Config::default()
+            ..Config::cautious()
         };
         let mut queue = Queue::new(config, 100);
         let now = sample(&mut queue, 0, 90);
@@ -1275,7 +1306,7 @@ mod tests {
     #[test]
     fn a_lingering_or_orphaned_group_cannot_displace_the_oldest_runnable_job() {
         for disconnected in [false, true] {
-            let mut queue = Queue::new(Config::default(), 100);
+            let mut queue = Queue::new(Config::cautious(), 100);
             let now = sample(&mut queue, 0, 130);
             let mut detached = request(&mut queue, 1, 1, now);
             let mut owned = request(&mut queue, 2, 1, now);
@@ -1305,7 +1336,7 @@ mod tests {
     #[test]
     fn brake_freezes_the_newest_started_group_first_and_stops_at_the_oldest() {
         let start = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
         let mut clients = [
             request(&mut queue, 1, 1, start),
@@ -1358,7 +1389,7 @@ mod tests {
     #[test]
     fn cliff_protects_the_oldest_owned_runner_and_skips_recorded_orphans() {
         let now = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         queue.observe_pressure(now, Some(pressure(130, PressureLevel::Normal)));
         let mut clients = [1, 2, 3, 4].map(|id| request(&mut queue, id, 1, now));
         queue.admit(now);
@@ -1408,7 +1439,7 @@ mod tests {
     #[test]
     fn cliff_skips_legacy_detached_unstarted_exiting_and_out_of_range_jobs() {
         let now = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         queue.observe_pressure(now, Some(pressure(130, PressureLevel::Normal)));
         let mut clients: Vec<_> = [
             (1, 1, GroupControl::Cliff), // oldest running
@@ -1461,7 +1492,7 @@ mod tests {
     #[test]
     fn cliff_prefers_newest_frozen_then_newest_running_and_spaces_kills() {
         let start = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
         let mut middle = request(&mut queue, 1, 1, start);
         let mut newest = request(&mut queue, 2, 1, start);
@@ -1543,7 +1574,7 @@ mod tests {
     #[test]
     fn cliff_retry_gets_the_released_reservation_before_an_ordinary_waiter() {
         let now = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 4);
+        let mut queue = Queue::new(Config::cautious(), 4);
         queue.observe_pressure(now, Some(pressure(130, PressureLevel::Normal)));
         let mut oldest = request(&mut queue, 1, 1, now);
         let (replies, mut victim) = mpsc::channel(8);
@@ -1724,7 +1755,7 @@ mod tests {
 
     #[test]
     fn an_unacknowledged_freeze_expires_drops_its_client_and_frees_the_brake() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let [_, mut middle, mut newest] = started_clients(&mut queue, now, GroupControl::Brake);
         let (serial, second, authorized) = authorize_newest_freeze(&mut queue, &mut newest);
@@ -1734,7 +1765,7 @@ mod tests {
         assert!(newest.try_recv().is_err());
         // While it is pending, admission waits with `Reason::Brake` (pressure permitting).
         assert!(queue.controls.pending.is_some());
-        let expired = authorized + Config::default().tick;
+        let expired = authorized + Config::cautious().tick;
         queue.advance_control(expired);
         assert!(matches!(newest.try_recv(), Ok(DaemonMessage::Close)));
         let brake_holds_admission = queue.controls.pending.is_some()
@@ -1770,7 +1801,7 @@ mod tests {
 
     #[test]
     fn a_close_that_finds_a_full_channel_is_retried() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let _clients = [1, 2].map(|id| request(&mut queue, id, 1, now));
         let (reply, mut newest) = mpsc::channel(8);
@@ -1783,7 +1814,7 @@ mod tests {
         while newest.try_recv().is_ok() {}
         let (_, _, authorized) = authorize_newest_freeze(&mut queue, &mut newest);
         while filler.try_send(DaemonMessage::StatusEnd).is_ok() {}
-        let expired = authorized + Config::default().tick;
+        let expired = authorized + Config::cautious().tick;
         queue.advance_control(expired);
         let backlog = std::iter::from_fn(|| newest.try_recv().ok()).count();
         assert_eq!(
@@ -1799,12 +1830,12 @@ mod tests {
     #[test]
     fn an_expired_cliff_kill_holds_the_cliff_until_its_group_is_gone() {
         let start = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
         let [mut oldest, mut middle, mut newest] =
             started_clients(&mut queue, start, GroupControl::Cliff);
         let cliff = authorize_newest_kill(&mut queue, &mut newest, start);
-        let expired = start + Config::default().tick;
+        let expired = start + Config::cautious().tick;
         cliff(&mut queue, expired);
         assert!(matches!(newest.try_recv(), Ok(DaemonMessage::Close)));
         // A paused `maq run` may still deliver its kill: no other kill while its group may live.
@@ -1823,7 +1854,7 @@ mod tests {
                 "second {second} after the group ended"
             );
         }
-        cliff(&mut queue, gone + Config::default().cliff_kill_interval);
+        cliff(&mut queue, gone + Config::cautious().cliff_kill_interval);
         assert!(is_prepare(&mut middle));
         assert!(oldest.try_recv().is_err());
     }
@@ -1831,7 +1862,7 @@ mod tests {
     #[test]
     fn an_expired_cliff_kill_ends_its_hold_when_the_owner_redeclares() {
         let start = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
         let [_, mut middle, mut newest] = started_clients(&mut queue, start, GroupControl::Cliff);
         let cliff = authorize_newest_kill(&mut queue, &mut newest, start);
@@ -1856,13 +1887,13 @@ mod tests {
             assert!(middle.try_recv().is_err(), "second {second}");
             assert!(!is_prepare(&mut returned), "second {second}");
         }
-        cliff(&mut queue, back + Config::default().cliff_kill_interval);
+        cliff(&mut queue, back + Config::cautious().cliff_kill_interval);
         assert!(is_prepare(&mut middle) || is_prepare(&mut returned));
     }
 
     #[test]
     fn brake_uses_the_rolling_average_and_never_targets_an_exiting_group() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let mut oldest = request(&mut queue, 1, 1, now);
         let mut middle = request(&mut queue, 2, 1, now);
@@ -1893,7 +1924,7 @@ mod tests {
 
     #[test]
     fn brake_preserves_reservations_and_resumes_in_start_order_before_granting() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let mut oldest = request(&mut queue, 1, 1, now);
         let mut middle = request(&mut queue, 2, 1, now);
@@ -1994,7 +2025,7 @@ mod tests {
 
     #[test]
     fn brake_doubles_each_refreeze_calm_time_to_160_seconds_and_resets_at_five_minutes() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let mut oldest = request(&mut queue, 1, 1, now);
         let mut newest = request(&mut queue, 2, 1, now);
@@ -2041,7 +2072,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_the_oldest_frozen_job_when_the_last_runner_finishes() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let mut oldest = request(&mut queue, 1, 1, now);
         let mut newer = request(&mut queue, 2, 1, now);
@@ -2078,7 +2109,7 @@ mod tests {
 
     #[test]
     fn late_readiness_and_a_queued_completion_cannot_authorize_a_stale_freeze() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let mut older = request(&mut queue, 1, 1, now);
         let mut newer = request(&mut queue, 2, 1, now);
@@ -2112,7 +2143,7 @@ mod tests {
 
     #[test]
     fn an_ownerless_frozen_group_keeps_its_reservation_and_does_not_block_owned_jobs() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let mut oldest = request(&mut queue, 1, 1, now);
         let mut middle = request(&mut queue, 2, 4, now);
@@ -2168,7 +2199,7 @@ mod tests {
 
     #[test]
     fn brake_controls_only_owned_groups_and_clears_the_frozen_state_after_exit_thaw() {
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let now = sample(&mut queue, 0, 130);
         let mut oldest = request(&mut queue, 1, 1, now);
         let mut owned = request(&mut queue, 2, 1, now);
@@ -2219,7 +2250,7 @@ mod tests {
     #[test]
     fn pressure_gate_requires_continuous_calm_even_after_the_level_drops() {
         let start = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         let mut job = request(&mut queue, 1, 1, start);
 
         let samples = [
@@ -2277,7 +2308,7 @@ mod tests {
         let mut queue = Queue::new(
             Config {
                 budget: Budget::Bytes(10),
-                ..Config::default()
+                ..Config::cautious()
             },
             0,
         );
@@ -2360,7 +2391,7 @@ mod tests {
             Config {
                 budget: Budget::Bytes(10),
                 head_pass_limit: Duration::from_millis(20),
-                ..Config::default()
+                ..Config::cautious()
             },
             0,
         );
@@ -2438,7 +2469,7 @@ mod tests {
     #[test]
     fn completion_keeps_the_measured_peak_after_the_footprint_falls() {
         let now = UNIX_EPOCH + Duration::from_secs(1);
-        let mut queue = Queue::new(Config::default(), 100);
+        let mut queue = Queue::new(Config::cautious(), 100);
         queue.observe_pressure(now, Some(pressure(200, PressureLevel::Normal)));
         let mut job = request(&mut queue, 1, 4, now);
         queue.admit(now);

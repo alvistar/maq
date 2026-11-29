@@ -72,9 +72,10 @@ running (§7). `uninstall` unloads and removes the plist. An empty lock file in 
 support directory serializes the service commands. Upgrade: `brew upgrade maq && maq service install`.
 ([Daemon…](https://github.com/alvistar/guardrails/issues/16))
 
-### `maq daemon`
+### `maq daemon [--profile <name>]`
 
-The daemon itself, run by launchd as the user (never root).
+The daemon itself, run by launchd as the user (never root). `--profile` chooses the profile (§12) and wins
+over the config's `profile` key; an unknown name fails startup.
 
 ## 4. Exit codes and stderr of `maq run`
 
@@ -235,7 +236,7 @@ Each tick reads:
   zero-byte requests, while measured reservations exceed the budget.
 - **Memory budget**: `budget`, default 50 % of physical RAM (24 GiB on 48 GiB); an absolute value
   overrides.
-- **Pressure gate**: closes when nc/c < 1.0; reopens when nc/c > 1.25 for 10 s; always closed at
+- **Pressure gate**: closes when nc/c < `gate_close_ratio` (1.0 in every profile but `packed`); reopens when nc/c > 1.25 for 10 s; always closed at
   pressure level 4.
 - **Order.** Frozen jobs with a connected owner resume before any new admission. An ownerless group
   keeps its reservation. Then the head of the queue (oldest
@@ -266,7 +267,8 @@ expiry check and its signal can still deliver the action late; the model `models
 that this keeps every reservation and the kill interval
 ([#7](https://github.com/alvistar/maq/issues/7)).
 
-- **Freeze**: when the 5 s average of nc/c < 1.0, SIGSTOP the newest running job's process group. At
+- **Freeze**: when the average of nc/c over `freeze_avg_window` is below `freeze_ratio` (profile
+  `balanced`: 2 s below 0.67, where macOS starts pressure-driven swap), SIGSTOP the newest running job's process group. At
   least 20 s between two freezes. Repeat while the condition holds, until only the oldest runs. When the
   oldest runs alone, the brake does nothing.
 - **Resume**: when nc/c > 1.25 for the job's calm time (10 s), SIGCONT the frozen job that started first; one at a
@@ -305,17 +307,32 @@ again, because the paused client may still deliver the old kill. The brake and a
 daemon start (`maq service install` restarts it). Unknown keys and invalid values fail startup.
 Memory strings use integer `G` or `M` units. Durations use integer `s`, `m` or `h` units.
 
+**Profiles.** `profile` names a set of thresholds; the default is `balanced`. A key written in the config
+wins over its profile's value. The aim is to keep the Mac out of the red zone (pressure level 4, nc/c
+< 0.52) while letting it work in the yellow one (level 2, nc/c < 1.0)
+([#14](https://github.com/alvistar/maq/issues/14)):
+
+| profile | `gate_close_ratio` | `freeze_ratio` | `freeze_avg_window` | effect |
+|---|---|---|---|---|
+| `cautious` | 1.0 | 1.0 | `"5s"` | freezes as soon as the Mac turns yellow |
+| `balanced` | 1.0 | 0.67 | `"2s"` | freezes when pressure-driven swap starts |
+| `packed` | 0.8 | 0.6 | `"1s"` | admits deeper into yellow, freezes just above red |
+
+`freeze_ratio` must be below `gate_open_ratio`, so a frozen job never resumes into a freeze.
+
 | key | default |
 |---|---|
+| `profile` | `"balanced"` |
 | `budget` | `"50%"` (or an absolute `"24G"`) |
 | `default_request` | `"4G"` |
 | `head_pass_limit` (T) | `"10m"` |
-| `gate_close_ratio` | `1.0` |
+| `gate_close_ratio` | from the profile |
+| `freeze_ratio` | from the profile |
 | `gate_open_ratio` | `1.25` |
 | `gate_open_calm` | `"10s"` |
 | `tick` | `"1s"` |
 | `restart_wait` | `"5s"` |
-| `freeze_avg_window` | `"5s"` |
+| `freeze_avg_window` | from the profile |
 | `freeze_interval` | `"20s"` |
 | `resume_interval` | `"20s"` |
 | `damping_window` | `"5m"` |
@@ -345,5 +362,7 @@ tag == VERSION gate. `dist` (cargo-dist) builds `aarch64-apple-darwin` and updat
 ## 15. Known unknowns (measure after v1 runs)
 
 - Margin in seconds between "cliff near" and the kernel acting; whether 90 % is early enough.
-- Whether gate and resume thresholds 1.25 / 10 s are right.
+- Whether gate and resume thresholds 1.25 / 10 s are right, and whether `balanced` and `packed` stay out
+  of the red zone (nc/c falls from 1.0 to 0.67 in 1–2 s on a 48 GiB Mac:
+  [#4](https://github.com/alvistar/maq/issues/4#issuecomment-7252669770)).
 - Real cap on swap files on macOS 26.

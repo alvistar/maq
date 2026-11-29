@@ -39,6 +39,10 @@ _Avoid_: learned cap, cap
 The part that authorizes freezing the newest running queue job under memory pressure while protecting the oldest. It leaves kills to the cliff.
 _Avoid_: throttle, oomd
 
+**Profile**:
+A named set of the pressure gate's and the brake's thresholds, chosen for the whole daemon: `cautious`, `balanced` or `packed`.
+_Avoid_: mode, preset
+
 **Orphan**:
 A running job of the queue whose caller has gone without saying it ended; it keeps its reservation while its processes live, and nobody restarts it.
 _Avoid_: zombie, lost job

@@ -1264,6 +1264,27 @@ fn starts_a_command_through_a_private_socket_and_reports_its_exit() {
 }
 
 #[test]
+fn an_unknown_or_missing_command_line_profile_fails_before_binding_the_socket() {
+    let daemon = Daemon::start();
+    for args in [
+        &["daemon", "--profile", "turbo"][..],
+        &["daemon", "--profile"][..],
+    ] {
+        let output = daemon
+            .maq()
+            .env("HOME", &daemon.dir)
+            .env("MAQ_SOCKET", daemon.dir.join("other.sock"))
+            .args(args)
+            .output()
+            .expect("daemon should exit");
+        assert_eq!(output.status.code(), Some(125), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).expect("diagnostic UTF-8");
+        assert!(stderr.starts_with("maq: "), "{args:?}: {stderr}");
+        assert!(!daemon.dir.join("other.sock").exists(), "{args:?}");
+    }
+}
+
+#[test]
 fn invalid_config_fails_before_binding_the_socket() {
     let daemon = Daemon::start();
     let config_dir = daemon.dir.join("Library/Application Support/maq");
@@ -1275,6 +1296,8 @@ fn invalid_config_fails_before_binding_the_socket() {
         "budget = \"101%\"",
         "nice = 20",
         "gate_close_ratio = nan",
+        "profile = \"turbo\"",
+        "freeze_ratio = 1.5",
     ] {
         fs::write(&config, invalid).expect("write invalid config");
         let output = daemon
