@@ -1,10 +1,25 @@
 #!/bin/sh
 # Check the models with tla-mc: one compile, then each scenario and each rule turned off.
 #   ./check.sh            every row below; exit 1 when a row's verdict differs
-# Needs quint (mise) and tla-mc: ../.claude/skills/quint-modelling/scripts/tlamc.sh install
+# Needs quint (mise) and the formal-verification plugin of alvistar-skills, whose quint-modelling skill
+# holds tlamc.sh (run its `install` once per machine). TLAMC_SH overrides the script's path.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-tlamc=$here/../.claude/skills/quint-modelling/scripts/tlamc.sh
+tlamc=${TLAMC_SH:-$(python3 -I -c '
+import json, os, sys
+path = os.path.expanduser("~/.claude/plugins/installed_plugins.json")
+try:
+    rows = json.load(open(path)).get("plugins", {}).get("formal-verification@alvistar-skills", [])
+except (OSError, ValueError):
+    rows = []
+for row in rows:
+    print(os.path.join(row["installPath"], "skills/quint-modelling/scripts/tlamc.sh"))
+    break
+')}
+if [ ! -x "$tlamc" ]; then
+    echo "check.sh: tlamc.sh not found; install the plugin: claude plugin install formal-verification@alvistar-skills" >&2
+    exit 2
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/maq-models-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 "$tlamc" compile "$here" control.qnt "$work/control" initControl step safe "${QUINT_PORT:-18240}" || exit 1
