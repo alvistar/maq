@@ -25,7 +25,7 @@ stale_after: 2027-02-28
 
 **Not yet built:**
 - The remaining v1 work is specified in `SPEC.md` from the wayfinder map in `alvistar/guardrails` (issue 3, closed tickets 7–21). The first release still needs write access to `alvistar/homebrew-tap` and a real release run.
-- Unmeasured numbers to tune after v1 runs: the cliff margin in seconds, whether 90 % compressor ratio is early enough, the 1.25 / 10 s gate and resume values, whether the `balanced` and `packed` profiles stay out of the red zone ([profiles](https://github.com/alvistar/maq/issues/14), [cliff signal](https://github.com/alvistar/guardrails/issues/18), [brake parameters](https://github.com/alvistar/guardrails/issues/19)).
+- Unmeasured numbers to tune after v1 runs: the cliff margin in seconds, whether 90 % compressor ratio is early enough, the 1.25 / 10 s gate and resume values, whether the `balanced` and `packed` profiles stay out of the red zone on other Macs and real builds (one run each on 2026-11-29 never went below nc/c 0.64: [profiles](https://github.com/alvistar/maq/issues/14), [cliff signal](https://github.com/alvistar/guardrails/issues/18), [brake parameters](https://github.com/alvistar/guardrails/issues/19)).
 
 **Known issues:**
 - None known.

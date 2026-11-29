@@ -2,7 +2,9 @@
 """maq brake load test (knowledge/playbooks/load-test-the-brake.md), with safety stops.
 
 Run from the repository root after `cargo build --locked`:
-    python3 scripts/load-test-brake.py [--victim 6] [--hog 4] [--max-hogs 6]
+    python3 scripts/load-test-brake.py --profile balanced --hog 5 --max-hogs 9 \\
+        --skip-outside --stop-ncc 0.55 --stop-for 2
+The stop options set when every hog is terminated; keep them clear of the red zone (nc/c 0.52).
 Ctrl-C at any time: every hog and the dev daemon get SIGTERM.
 """
 import argparse, json, os, re, signal, subprocess, sys, tempfile, time
@@ -15,7 +17,7 @@ while True:
             chunk[offset] ^= 1
     time.sleep(0.2)'''
 
-STOP_NCC, STOP_COMP, STOP_SWAPDISK = 0.67, 0.80, 16 << 30
+_STOP_NCC, STOP_COMP, STOP_SWAPDISK = 0.67, 0.80, 16 << 30
 GiB = 1 << 30
 
 ap = argparse.ArgumentParser()
@@ -23,9 +25,14 @@ ap.add_argument("--victim", type=int, default=6)
 ap.add_argument("--hog", type=int, default=4)
 ap.add_argument("--max-hogs", type=int, default=6)
 ap.add_argument("--settle", type=int, default=30, help="seconds to watch after each hog")
+ap.add_argument("--profile")
+ap.add_argument("--outside-push", action="store_true")
+ap.add_argument("--stop-ncc", type=float, default=0.67)
+ap.add_argument("--stop-for", type=int, default=3)
 ap.add_argument("--skip-outside", action="store_true")
 ap.add_argument("--resume-wait", type=int, default=400)
 args = ap.parse_args()
+STOP_NCC = args.stop_ncc
 
 maq = os.path.abspath("target/debug/maq")
 if not os.access(maq, os.X_OK):
@@ -35,12 +42,13 @@ env = dict(os.environ, MAQ_SOCKET=f"{scratch}/maq.sock")
 env.pop("MAQ_JOB", None); env.pop("CI", None)
 dlog = f"{scratch}/daemon.log"
 trace = open(f"{scratch}/trace.tsv", "w")
-trace.write("t\tphase\tncc\tlevel\tcomp_ratio\tswap_disk_free_gib\tjobs\n")
+trace.write("t\tphase\tncc\tlevel\tcomp_ratio\tswap_disk_free_gib\tjobs\tapp_gb\tcompressed_gb\tcache_gb\twired_gb\tswap_used_gb\n")
 procs = []  # (label, Popen, kind)
 t0 = time.time()
 phase = "start"
 findings = []
 low_since = None
+min_ncc = None
 
 
 def say(msg):
@@ -81,17 +89,36 @@ def label_of(job):
     return cmd[-1] if cmd else "?"
 
 
+def activity():
+    out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+    pages = {k.strip(): int(v.strip(" .")) for k, v in re.findall(r"^([^:\n]+):\s+(\d+)\.", out, re.M)}
+    gb = lambda key: pages.get(key, 0) * 16384 / 1e9
+    swap = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True).stdout
+    used = re.search(r"used = ([\d.]+)M", swap)
+    return (
+        gb("Anonymous pages") - gb("Pages purgeable"),
+        gb("Pages occupied by compressor"),
+        gb("File-backed pages") + gb("Pages purgeable"),
+        gb("Pages wired down"),
+        float(used.group(1)) * 1048576 / 1e9 if used else 0.0,
+    )
+
+
 def sample():
     ncc, level, comp, sd = readings()
     jobs = status()
     js = ",".join(f"{label_of(j)}={j['state']}" for j in jobs)
-    trace.write(f"{time.time()-t0:.1f}\t{phase}\t{ncc}\t{level}\t{comp:.3f}\t{(sd or 0)/GiB:.1f}\t{js}\n")
+    act = "\t".join(f"{v:.2f}" for v in activity())
+    trace.write(f"{time.time()-t0:.1f}\t{phase}\t{ncc}\t{level}\t{comp:.3f}\t{(sd or 0)/GiB:.1f}\t{js}\t{act}\n")
     trace.flush()
+    global min_ncc
+    if ncc is not None and (min_ncc is None or ncc < min_ncc):
+        min_ncc = ncc
     global low_since
     if ncc is not None and ncc < STOP_NCC:
         low_since = low_since or time.time()
-        if time.time() - low_since >= 3:
-            abort(f"nc/c below {STOP_NCC} for 3 s (now {ncc:.2f})")
+        if time.time() - low_since >= args.stop_for:
+            abort(f"nc/c below {STOP_NCC} for {args.stop_for} s (now {ncc:.2f})")
     else:
         low_since = None
     if level == "Critical":
@@ -126,6 +153,7 @@ def abort(why):
 
 def finish(code):
     cleanup()
+    say(f"lowest nc/c seen: {min_ncc}")
     if daemon.poll() is None:
         daemon.send_signal(signal.SIGTERM)
         try:
@@ -138,14 +166,14 @@ def finish(code):
     sys.exit(code)
 
 
-def start_queue(label, gib):
+def start_queue(label, gib, wait=120):
     err = open(f"{scratch}/{label}.stderr", "w")
     p = subprocess.Popen(
         [maq, "run", "--mem", f"{gib}G", "--", "python3", "-c", HOG, str(gib), label],
         env=env, stderr=err, stdout=subprocess.DEVNULL,
     )
     procs.append((label, p, "queue"))
-    deadline = time.time() + 120
+    deadline = time.time() + wait
     while time.time() < deadline:
         _, jobs = sample()
         if any(label_of(j) == label and j["state"] == "running" for j in jobs):
@@ -174,9 +202,10 @@ def watch(seconds, until=None):
 
 
 signal.signal(signal.SIGINT, lambda *_: (say("interrupted"), finish(130)))
-daemon = subprocess.Popen([maq, "daemon"], env=env, stderr=open(dlog, "w"))
+daemon = subprocess.Popen([maq, "daemon"] + (["--profile", args.profile] if args.profile else []), env=env, stderr=open(dlog, "w"))
 time.sleep(4)
 ncc, level, comp, sd = readings()
+say(f"profile {args.profile or 'config default'}; stop below nc/c {STOP_NCC} for {args.stop_for} s")
 say(f"baseline nc/c={ncc} level={level} compressor={comp:.2f} swap+disk free={(sd or 0)/GiB:.0f} GiB")
 if ncc is None or ncc < 2.0 or level != "Normal":
     say("baseline too close to pressure; close heavy apps and retry")
@@ -186,8 +215,20 @@ if ncc is None or ncc < 2.0 or level != "Normal":
 phase = "queue"
 start_queue("oldest", args.victim)
 frozen_at = None
+outside_push = False
 for i in range(1, args.max_hogs + 1):
-    start_queue(f"hog{i}", args.hog)
+    if not outside_push:
+        p = start_queue(f"hog{i}", args.hog, wait=15)
+        if not any(label_of(j) == f"hog{i}" and j["state"] == "running" for j in status()):
+            p.send_signal(signal.SIGTERM)
+            if not args.outside_push:
+                say(f"hog{i} waits (budget or pressure gate, see its stderr); no more load")
+                watch(args.settle, until=lambda js: any(j["state"] == "frozen" for j in js))
+                break
+            say(f"budget full: hog{i} withdrawn; the rest of the load comes from outside the queue")
+            outside_push = True
+    if outside_push:
+        start_outside(f"push{i}", args.hog)
     jobs = watch(args.settle, until=lambda js: any(j["state"] == "frozen" for j in js))
     if any(j["state"] == "frozen" for j in jobs):
         frozen_at = i
@@ -209,7 +250,7 @@ else:
     # Phase 2: terminate the running hogs (not oldest), watch frozen jobs resume oldest first.
     phase = "resume"
     for label, p, kind in procs:
-        if label in running and label != "oldest":
+        if (label in running and label != "oldest") or (kind == "outside" and p.poll() is None):
             p.send_signal(signal.SIGTERM)
             say(f"terminated {label}")
     order, seen = [], set(frozen)
