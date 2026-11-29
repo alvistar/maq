@@ -41,12 +41,15 @@ much as its ratio.
 Chosen option: two thresholds and three profiles (`cautious`, `balanced`, `packed`), `balanced` by
 default, chosen with the `profile` key or `maq daemon --profile`. Each profile also sets the memory
 budget: the second balanced load test showed a 50 % budget stopping admission with the Mac still green,
-so the budget grows with the profile and the gate and the brake do the protecting. Admission stays cautious because
+so the budget grows with the profile and the gate and the brake do the protecting. A third run then
+showed the gate itself closing on single one-second dips while the Mac stayed green, so the gate, like
+the brake, closes on an average over a window the profile sets. Admission stays cautious because
 waiting costs little; the brake waits for the point where macOS starts pressure-driven swap. The
 values each profile sets are in the table `Profile::thresholds` returns and in `SPEC.md` §12.
 
 ### Consequences
 
+- `cautious` keeps a one-second gate window: a single low sample closes the gate, as before the profiles.
 - The values of `balanced` and `packed` are estimates until a load test shows each one keeps nc/c above
   the red line; record those runs on issue 14 and in the [load-test playbook](/playbooks/load-test-the-brake.md).
 - Brake tests written before the profiles run under `Config::cautious()`, the thresholds they were

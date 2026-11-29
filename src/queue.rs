@@ -277,6 +277,8 @@ pub(crate) struct Queue {
     jobs: BTreeMap<JobId, Job>,
     last_admission: u64,
     pressure_gate: PressureGate,
+    /// Consecutive nc/c samples within `gate_close_window`; their average closes the gate.
+    gate_readings: VecDeque<(SystemTime, f64)>,
     started_count: u64,
     epoch: u64,
     recovery_started: Option<SystemTime>,
@@ -293,6 +295,7 @@ impl Queue {
             jobs: BTreeMap::new(),
             last_admission: 0,
             pressure_gate: PressureGate::Unmeasured,
+            gate_readings: VecDeque::new(),
             started_count: 0,
             epoch: 0,
             recovery_started: None,
@@ -931,12 +934,35 @@ impl Queue {
     pub(crate) fn observe_pressure(&mut self, now: SystemTime, sample: Option<Pressure>) {
         use PressureGate::{Closed, Open, Unmeasured};
         let closed = Closed { calm: None };
+        let gap = self
+            .gate_readings
+            .back()
+            .is_some_and(|(previous, _)| !consecutive(now, *previous, self.config.tick));
+        if sample.is_none() || gap {
+            self.gate_readings.clear();
+        }
+        if let Some(pressure) = sample {
+            while self
+                .gate_readings
+                .front()
+                .is_some_and(|(at, _)| elapsed(now, *at, self.config.gate_close_window))
+            {
+                self.gate_readings.pop_front();
+            }
+            self.gate_readings.push_back((now, pressure.ratio()));
+        }
+        let average = self
+            .gate_readings
+            .iter()
+            .map(|(_, ratio)| ratio)
+            .sum::<f64>()
+            / f64::from(u32::try_from(self.gate_readings.len().max(1)).unwrap_or(u32::MAX));
         self.pressure_gate = match sample {
             Some(pressure)
                 if matches!(
                     pressure.level,
                     PressureLevel::Normal | PressureLevel::Warning
-                ) && pressure.ratio() >= self.config.gate_close_ratio =>
+                ) && average >= self.config.gate_close_ratio =>
             {
                 match self.pressure_gate {
                     Open | Unmeasured => Open,
@@ -2245,6 +2271,34 @@ mod tests {
         ));
         queue.exit_thawed(2);
         assert_eq!(state(&queue), State::Running);
+    }
+
+    #[test]
+    fn the_balanced_gate_ignores_a_one_second_dip_and_closes_on_a_low_average() {
+        let start = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 100);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        for seconds in 0..=4 {
+            queue.observe_pressure(at(seconds), Some(pressure(300, PressureLevel::Normal)));
+        }
+        queue.observe_pressure(at(5), Some(pressure(60, PressureLevel::Warning)));
+        let mut first = request(&mut queue, 1, 1, at(5));
+        queue.admit(at(5));
+        assert!(
+            matches!(first.try_recv(), Ok(DaemonMessage::Grant { id: 1, .. })),
+            "a one-second dip must not close the gate"
+        );
+        for seconds in 6..=11 {
+            queue.observe_pressure(at(seconds), Some(pressure(90, PressureLevel::Warning)));
+        }
+        let mut second = request(&mut queue, 2, 1, at(11));
+        queue.admit(at(11));
+        while let Ok(message) = second.try_recv() {
+            assert!(
+                !matches!(message, DaemonMessage::Grant { .. }),
+                "a 5 s average of 0.90 closes the gate"
+            );
+        }
     }
 
     #[test]

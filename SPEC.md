@@ -236,7 +236,9 @@ Each tick reads:
   zero-byte requests, while measured reservations exceed the budget.
 - **Memory budget**: `budget`, a share of physical RAM set by the profile (§12; `balanced`: 75 %, 36 GiB
   on 48 GiB); an absolute value overrides.
-- **Pressure gate**: closes when nc/c < `gate_close_ratio` (1.0 in every profile but `packed`); reopens when nc/c > 1.25 for 10 s; always closed at
+- **Pressure gate**: closes when the average of nc/c over `gate_close_window` is below `gate_close_ratio`
+  (`balanced`: 5 s below 1.0), so a one-second dip from the kernel compressing pages does not stop the
+  queue; reopens when nc/c > 1.25 for 10 s; always closed at
   pressure level 4.
 - **Order.** Frozen jobs with a connected owner resume before any new admission. An ownerless group
   keeps its reservation. Then the head of the queue (oldest
@@ -312,14 +314,16 @@ wins over its profile's value. The aim is to keep the Mac out of the red zone (p
 < 0.52) while letting it work in the yellow one (level 2, nc/c < 1.0)
 ([#14](https://github.com/alvistar/maq/issues/14)):
 
-| profile | `budget` | `gate_close_ratio` | `freeze_ratio` | `freeze_avg_window` | effect |
-|---|---|---|---|---|---|
-| `cautious` | `"50%"` | 1.0 | 1.0 | `"5s"` | freezes as soon as the Mac turns yellow |
-| `balanced` | `"75%"` | 1.0 | 0.67 | `"2s"` | freezes when pressure-driven swap starts |
-| `packed` | `"90%"` | 0.8 | 0.6 | `"1s"` | admits deeper into yellow, freezes just above red |
+| profile | `budget` | `gate_close_ratio` | `gate_close_window` | `freeze_ratio` | `freeze_avg_window` | effect |
+|---|---|---|---|---|---|---|
+| `cautious` | `"50%"` | 1.0 | `"1s"` | 1.0 | `"5s"` | freezes as soon as the Mac turns yellow |
+| `balanced` | `"75%"` | 1.0 | `"5s"` | 0.67 | `"2s"` | freezes when pressure-driven swap starts |
+| `packed` | `"90%"` | 0.8 | `"3s"` | 0.6 | `"1s"` | admits deeper into yellow, freezes just above red |
 
 The budget grows with the profile because the pressure gate and the brake, not the budget, are what
 keep the Mac out of red: at 50 % the queue stopped admitting with the Mac still green (nc/c about 6).
+The gate averages for the same reason: with a 75 % or 90 % budget, one-second dips to 0.67 every 15 s or
+so, with the Mac otherwise green, closed it on each dip and held the queue at 26 GiB.
 
 `freeze_ratio` must be below `gate_open_ratio`, so a frozen job never resumes into a freeze.
 
@@ -330,6 +334,7 @@ keep the Mac out of red: at 50 % the queue stopped admitting with the Mac still 
 | `default_request` | `"4G"` |
 | `head_pass_limit` (T) | `"10m"` |
 | `gate_close_ratio` | from the profile |
+| `gate_close_window` | from the profile |
 | `freeze_ratio` | from the profile |
 | `gate_open_ratio` | `1.25` |
 | `gate_open_calm` | `"10s"` |

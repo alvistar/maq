@@ -38,6 +38,7 @@ pub(crate) enum Profile {
 struct Thresholds {
     budget_percent: u8,
     gate_close_ratio: f64,
+    gate_close_window: u32,
     freeze_ratio: f64,
     freeze_avg_window: u32,
 }
@@ -59,18 +60,21 @@ impl Profile {
             Self::Cautious => Thresholds {
                 budget_percent: 50,
                 gate_close_ratio: 1.0,
+                gate_close_window: 1,
                 freeze_ratio: 1.0,
                 freeze_avg_window: 5,
             },
             Self::Balanced => Thresholds {
                 budget_percent: 75,
                 gate_close_ratio: 1.0,
+                gate_close_window: 5,
                 freeze_ratio: 0.67,
                 freeze_avg_window: 2,
             },
             Self::Packed => Thresholds {
                 budget_percent: 90,
                 gate_close_ratio: 0.8,
+                gate_close_window: 3,
                 freeze_ratio: 0.6,
                 freeze_avg_window: 1,
             },
@@ -90,6 +94,8 @@ pub(crate) struct Config {
     #[serde(deserialize_with = "parse_duration")]
     pub(crate) head_pass_limit: Duration,
     pub(crate) gate_close_ratio: f64,
+    #[serde(deserialize_with = "parse_duration")]
+    pub(crate) gate_close_window: Duration,
     pub(crate) freeze_ratio: f64,
     pub(crate) gate_open_ratio: f64,
     #[serde(deserialize_with = "parse_duration")]
@@ -130,6 +136,7 @@ impl Default for Config {
             default_request: 4 * GIB,
             head_pass_limit: Duration::from_mins(10),
             gate_close_ratio: thresholds.gate_close_ratio,
+            gate_close_window: Duration::from_secs(u64::from(thresholds.gate_close_window)),
             freeze_ratio: thresholds.freeze_ratio,
             gate_open_ratio: 1.25,
             gate_open_calm: Duration::from_secs(10),
@@ -195,6 +202,10 @@ impl Config {
                 "gate_close_ratio",
                 toml::Value::Float(thresholds.gate_close_ratio),
             ),
+            (
+                "gate_close_window",
+                toml::Value::String(format!("{}s", thresholds.gate_close_window)),
+            ),
             ("freeze_ratio", toml::Value::Float(thresholds.freeze_ratio)),
             (
                 "freeze_avg_window",
@@ -209,6 +220,8 @@ impl Config {
         config.profile = profile;
         let invalid = if config.tick.is_zero() {
             Some("tick must be positive")
+        } else if config.gate_close_window.is_zero() || config.freeze_avg_window.is_zero() {
+            Some("gate_close_window and freeze_avg_window must be positive")
         } else if !config.gate_close_ratio.is_finite() || config.gate_close_ratio <= 0.0 {
             Some("gate_close_ratio must be finite and positive")
         } else if !config.gate_open_ratio.is_finite()
@@ -293,6 +306,7 @@ default_request = "4G"
 head_pass_limit = "10m"
 profile = "balanced"
 gate_close_ratio = 1.0
+gate_close_window = "5s"
 freeze_ratio = 0.67
 gate_open_ratio = 1.25
 gate_open_calm = "10s"
@@ -317,10 +331,11 @@ nice = 0
         }
     }
 
-    fn thresholds(config: &Config) -> (u64, f64, f64, Duration) {
+    fn thresholds(config: &Config) -> (u64, f64, Duration, f64, Duration) {
         (
             config.budget.resolve(100),
             config.gate_close_ratio,
+            config.gate_close_window,
             config.freeze_ratio,
             config.freeze_avg_window,
         )
@@ -330,15 +345,39 @@ nice = 0
     fn the_default_profile_is_balanced_and_brakes_below_the_admission_gate() {
         let config = Config::parse("", None).expect("valid config");
         assert_eq!(config.profile, Profile::Balanced);
-        assert_eq!(thresholds(&config), (75, 1.0, 0.67, Duration::from_secs(2)));
+        assert_eq!(
+            thresholds(&config),
+            (
+                75,
+                1.0,
+                Duration::from_secs(5),
+                0.67,
+                Duration::from_secs(2)
+            )
+        );
     }
 
     #[test]
     fn each_profile_sets_its_thresholds() {
         for (name, expected) in [
-            ("cautious", (50, 1.0, 1.0, Duration::from_secs(5))),
-            ("balanced", (75, 1.0, 0.67, Duration::from_secs(2))),
-            ("packed", (90, 0.8, 0.6, Duration::from_secs(1))),
+            (
+                "cautious",
+                (50, 1.0, Duration::from_secs(1), 1.0, Duration::from_secs(5)),
+            ),
+            (
+                "balanced",
+                (
+                    75,
+                    1.0,
+                    Duration::from_secs(5),
+                    0.67,
+                    Duration::from_secs(2),
+                ),
+            ),
+            (
+                "packed",
+                (90, 0.8, Duration::from_secs(3), 0.6, Duration::from_secs(1)),
+            ),
         ] {
             let config = Config::parse(&format!("profile = \"{name}\""), None).expect(name);
             assert_eq!(thresholds(&config), expected, "{name}");
@@ -354,7 +393,13 @@ nice = 0
         .expect("valid");
         assert_eq!(
             thresholds(&config),
-            (24 * GIB, 0.8, 0.55, Duration::from_secs(1))
+            (
+                24 * GIB,
+                0.8,
+                Duration::from_secs(3),
+                0.55,
+                Duration::from_secs(1)
+            )
         );
     }
 
@@ -362,7 +407,10 @@ nice = 0
     fn the_command_line_profile_overrides_the_config_key() {
         let config = Config::parse("profile = \"packed\"", Some("cautious")).expect("valid config");
         assert_eq!(config.profile, Profile::Cautious);
-        assert_eq!(thresholds(&config), (50, 1.0, 1.0, Duration::from_secs(5)));
+        assert_eq!(
+            thresholds(&config),
+            (50, 1.0, Duration::from_secs(1), 1.0, Duration::from_secs(5))
+        );
     }
 
     #[test]
