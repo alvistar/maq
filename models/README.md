@@ -24,15 +24,20 @@ expiry check and its signal, which the hold and the kept reservation make harmle
 ## Results
 
 On 2026-11-29, quint 0.33.1 and tla-mc v0.3.0 on an Apple Silicon Mac, bounds in `control.qnt`
-(3 jobs, 7 ticks, one pause):
+(3 jobs, one pause, time as ages capped at the longest interval, so every run length is covered);
+`./check.sh` took 8 s:
 
 | Invariant | Rules off | Verdict | Distinct states |
 |---|---|---|---|
-| `safe` | none | holds | 38,368,290 |
-| `safe` | `EXPIRY` | counterexample (stall) | 120 |
-| `safe` | `KILL_HOLD` | counterexample (kill spacing) | 13,416 |
-| `safe` | `CLIENT_CHECK` | holds: defence in depth | 24,729,525 |
-| `noLateSignal` | none | counterexample (residual window) | 270 |
+| `safe` | none | holds | 1,289,565 |
+| `safe` | `EXPIRY` | counterexample (stall) | 107 |
+| `safe` | `KILL_HOLD` | counterexample (kill spacing) | 8,113 |
+| `safe` | `CLIENT_CHECK` | holds: defence in depth | 1,418,430 |
+| `noLateSignal` | none | counterexample (residual window) | 209 |
 
-The checker is tla-mc; TLC is not run (`CLAUDE.md`, "Models"). The models are not in CI: run
-`./check.sh` by hand when a model or the code it governs changes, and update this table.
+The first version kept an absolute clock bounded at 7 ticks: 38,368,290 distinct states for the
+first row. Replacing every timestamp with a capped age cut that by 30 and removed the bound.
+
+The checker is tla-mc. TLC runs once by hand before a release, on the same rows, to look for a
+divergence (`quint verify --backend=tlc`): same verdicts, same distinct states. The models are not in
+CI: run `./check.sh` by hand when a model or the code it governs changes, and update this table.

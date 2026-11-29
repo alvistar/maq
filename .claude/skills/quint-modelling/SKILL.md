@@ -18,10 +18,11 @@ numbers (#n), scenario names and file names in the examples refer to that reposi
   once per machine (needs cargo), then `scripts/tlamc.sh compile` once per model change and
   `scripts/tlamc.sh check` for each scenario and each rule turned off. It prints `holds`, `cex` or `error`
   (see "Replay a trace and read the verdict"). Run the scripts from this skill's directory.
-- **tla-mc is the checker; TLC is not run by default.** On 2026-11-29 TLC checked about 0.5 million
-  distinct states a minute on maq's model, where tla-mc checked 38 million in 60 s. tla-mc rewrites
-  Apalache's TLA+ (`scripts/apa2tlamc.py`): a fold whose result depends on the visiting order can differ
-  from TLC. Run TLC (`quint verify --backend=tlc`) only when the owner asks, or a tla-mc verdict looks wrong.
+- **tla-mc is the checker; TLC runs once by hand before a release.** tla-mc rewrites Apalache's TLA+
+  (`scripts/apa2tlamc.py`), and a fold whose result depends on the visiting order can differ from TLC.
+  Before a release, run the same rows once with `quint verify --backend=tlc` and compare verdicts and
+  distinct states; a divergence stops the release. On 2026-11-29 TLC checked about 0.5 million distinct
+  states a minute on maq's first model, where tla-mc checked 38 million in 60 s.
 - **Run the checks by hand, not in CI**, whenever the model or the code it governs changes, and record
   the verdicts and distinct states next to the model.
 - **Quint's own trace** of a violation comes from `quint verify` or `quint run`, not from tla-mc.
@@ -63,6 +64,12 @@ Send Quint's own output to a file (`quint ... >"$log" 2>&1`) and read the file; 
 ## Make the checks fast enough to run
 
 Measure before you change a bound: on an idle machine, record the seconds and the distinct states of each run. Check with `ps` that no other worktree runs Quint or TLC; a busy machine skews every time.
+
+**Make time relative.** An absolute clock bounded at `MAX_T` multiplies every state by each tick and
+still covers only runs up to that bound. Store each timer as an age in ticks that stops growing at the
+longest interval a guard reads; one tick action ages them all. maq's control model went from 38.4 to
+1.3 million distinct states, with every run length covered (2026-11-29). A timer read only as "at least
+N ticks ago" needs no value above N.
 
 **Shrink the state before you shrink a bound.** A variable that keeps growing across a reset multiplies the distinct states when nothing can read its old value after the reset: TLC counts the same behaviour once for each value. Find every reader of the variable. If the reset empties every reader, reset the variable with them: the verdicts stay the same, and only the count of states falls. Example: the agent generation `ag.gen` went on across boots. Only the helper's `deliver` reads it, against the client of a queued request, and a boot empties the helper's queue and job. Starting it again at each boot took `marks-np05` from 30.3 to 9.2 million distinct states (#124). Write the argument next to the change (who reads the variable, and why no reader survives the reset), then check that every verdict and replay is unchanged. Repeat the reader search after every merge that changes the model. A field that only records history, such as the label of the last action, costs states in the same way: keep it only when a guard or a witness reads it.
 
