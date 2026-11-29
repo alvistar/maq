@@ -24,13 +24,13 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - The brake freezes newest and resumes oldest with damping on connected jobs; its threshold comes from a profile (`balanced` by default). [code]
 - The cliff selects a queue victim near the compressor or swap limit and retries the command at the head. [code]
 - A brake or cliff authorization expires after one tick; a paused `maq run` is dropped as a lost client, checked by the Quint model in `models/`. [code]
-- The release scaffold checks `VERSION` and generates the Apple Silicon archive and Homebrew formula locally. [code]
+- maq 0.1.0 is released: the tag workflow publishes the Apple Silicon archive on GitHub and the formula in `alvistar/homebrew-tap`; user docs are in `README.md` and `docs/`. [release]
 
 **Not yet built:**
-- First Homebrew release after `maq run` works and the owner configures tap access. [spec]
+- The `q` client's new form in `alvistar/guardrails`, which calls `maq run` (`SPEC.md` §13). [spec]
 
 **Known issues:**
-- None known.
+- Under the LaunchAgent the daemon's log is discarded: the plist sets no log file, so the log is read only by running `maq daemon` in a terminal. [code]
 
 ## Related
 
