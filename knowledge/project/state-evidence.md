@@ -8,7 +8,7 @@ tags:
 - what is owed
 sources: []
 code_refs: []
-last_updated: 2026-11-28
+last_updated: 2026-11-29
 stale_after: 2027-02-28
 ---
 
@@ -20,6 +20,7 @@ stale_after: 2027-02-28
 - 2026-11-28: an injected clock and readings exercised admission through pressure and footprint changes. The [counter playbook](/playbooks/read-macos-memory-counters.md) records the Apple Silicon `vm_stat` comparison. Cliff readings are evidence for tuning.
 - 2026-11-28: a fake clock and readings exercised the brake's ordering, damping and reservations. A native process test stopped and continued a command and observed its exit after TERM. The [real-pressure load run](/playbooks/load-test-the-brake.md) is still owed.
 - 2026-11-28: fake readings and clock exercised cliff thresholds, victim selection, and spacing. An isolated socket drove a native process group through two attempts and verified requeue and exit 137. The real cliff margin remains unmeasured.
+- 2026-11-29: `models/check.sh` ran tla-mc on `models/control.qnt` (3 jobs, 7 ticks): `safe` holds over 38,368,290 distinct states, and each rule turned off gives its counterexample. Fake-clock queue tests drop a paused client after one tick and hold the cliff after an expired kill; a client test refuses an expired action. A real paused `maq run` under real pressure was not driven. [Issue #7](https://github.com/alvistar/maq/issues/7)
 - 2026-11-28: `dist plan` and a local Apple Silicon build produced the expected archive and a formula without a `service` block. The release workflow checks the version before planning. See [regenerate-release-workflow](/playbooks/regenerate-release-workflow.md) for the patch and verification.
 
 **Not yet built:**
@@ -27,7 +28,7 @@ stale_after: 2027-02-28
 - Unmeasured numbers to tune after v1 runs: the cliff margin in seconds, whether 90 % compressor ratio is early enough, the 1.25 / 10 s gate and resume values ([cliff signal](https://github.com/alvistar/guardrails/issues/18), [brake parameters](https://github.com/alvistar/guardrails/issues/19)).
 
 **Known issues:**
-- On 2026-11-28, the integration review traced an authorized action waiting on a paused wrapper with its socket still open. Other brake and cliff actions wait, and a pending freeze or resume also delays grants. Socket closure triggers reconciliation. The owner accepted this for the integration PR and made a bounded authorization contract a first-release blocker. [Issue #7](https://github.com/alvistar/maq/issues/7)
+- None known.
 
 ## Related
 

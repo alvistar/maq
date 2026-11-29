@@ -206,6 +206,9 @@ pub(crate) enum DaemonMessage {
     ControlGroup {
         serial: u64,
         action: GroupAction,
+        /// Shared-clock deadline (`ffi::shared_clock`): the client refuses the action from then on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires: Option<u64>,
     },
     FrozenHeartbeat {
         elapsed: u64,
@@ -216,6 +219,8 @@ pub(crate) enum DaemonMessage {
         serial: u64,
         attempt: u32,
         max_attempts: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires: Option<u64>,
     },
     Finished {
         peak: u64,
@@ -227,6 +232,9 @@ pub(crate) enum DaemonMessage {
     Refused {
         message: String,
     },
+    /// Internal to the daemon: its session closes the client's connection. Never on the wire.
+    #[serde(skip)]
+    Close,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

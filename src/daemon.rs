@@ -348,6 +348,8 @@ async fn session(
                 DaemonMessage::StartedRecorded { .. } if version == PREVIOUS_VERSION => {}
                 DaemonMessage::State { reason, .. }
                     if version == PREVIOUS_VERSION && !matches!(reason, Reason::Memory | Reason::Head) => {}
+                // Dropping the socket: the client reads what was sent, then the end (#7).
+                DaemonMessage::Close => return Ok(()),
                 message => protocol::send(&mut write, &message).await?,
             },
         }

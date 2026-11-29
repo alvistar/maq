@@ -63,6 +63,16 @@ pub(crate) fn monotonic_epoch() -> io::Result<u64> {
     Ok(seconds.saturating_mul(1_000_000_000).saturating_add(nanos))
 }
 
+/// The clock `maq daemon` and `maq run` both read for an authorization's expiry: the machine-wide
+/// monotonic clock. Tests freeze it at zero, so an in-process daemon and client agree.
+pub(crate) fn shared_clock() -> Option<u64> {
+    if cfg!(test) {
+        Some(0)
+    } else {
+        monotonic_epoch().ok()
+    }
+}
+
 pub(crate) fn physical_ram() -> io::Result<u64> {
     // SAFETY: hw.memsize is a uint64_t sysctl.
     let bytes = unsafe { sysctl::<u64>(c"hw.memsize") }?;

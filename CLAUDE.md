@@ -14,8 +14,10 @@ then clippy, the tests, cargo-deny, cargo-machete and osv-scanner, the same two 
 
 Formal models live in `models/`: one Quint model per order between writers that crosses a process or a lock,
 listed in `models/README.md` (created with the first model). Write, run and record them with the
-`quint-modelling` skill in `.claude/skills/quint-modelling/`; tla-mc gives the fast exhaustive check, TLC
-the reference. Code that touches such an order checks or extends its model first.
+`quint-modelling` skill in `.claude/skills/quint-modelling/`. The checker is tla-mc, the Rust one, not
+TLC. Code that touches such an order checks or extends its model first. The models stay out of CI: run
+`models/check.sh` by hand when a model or the code it governs changes, and record the verdicts in
+`models/README.md`.
 
 ## Agent skills
 

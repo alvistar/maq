@@ -56,3 +56,4 @@ Rules the gate enforces:
 - [Keep the caller's controlling terminal](/decisions/caller-terminal-foreground.md) — A foreground job receives the caller's real terminal and keyboard signals directly.
 - [The Homebrew tap advances with stable releases](/decisions/homebrew-tap-advances.md) — A delayed release retry preserves the newest stable formula, and replaying a completed publication verifies what is already there.
 - [Let the owning client signal its process group](/decisions/client-signals-owned-group.md) — The daemon selects a job and the owning client keeps the group leader unreaped through signal delivery.
+- [Expire an unacknowledged authorization and drop its client](/decisions/authorization-expires-and-drops-the-client.md) — A brake or cliff authorization lasts one tick; without an acknowledgement the daemon drops that client as lost, and an expired kill holds the cliff until its group is settled.

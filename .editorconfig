@@ -18,3 +18,7 @@ indent_size = unset
 # Scripts copied from nand-update-agent keep that repository's 2-space indent, so they diff cleanly against it.
 [.claude/skills/**/scripts/**]
 indent_size = unset
+
+# Quint models use Quint's 2-space indent.
+[*.qnt]
+indent_size = 2

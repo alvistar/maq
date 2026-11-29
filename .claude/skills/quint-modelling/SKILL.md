@@ -18,10 +18,12 @@ numbers (#n), scenario names and file names in the examples refer to that reposi
   once per machine (needs cargo), then `scripts/tlamc.sh compile` once per model change and
   `scripts/tlamc.sh check` for each scenario and each rule turned off. It prints `holds`, `cex` or `error`
   (see "Replay a trace and read the verdict"). Run the scripts from this skill's directory.
-- **TLC stays the reference.** tla-mc rewrites Apalache's TLA+ (`scripts/apa2tlamc.py`); a fold whose result
-  depends on the visiting order agrees with TLC only while both choose the same order. Before you rely on a
-  tla-mc verdict for a release, cross-check it once with `quint verify --backend=tlc`: same verdict, same
-  distinct states.
+- **tla-mc is the checker; TLC is not run by default.** On 2026-11-29 TLC checked about 0.5 million
+  distinct states a minute on maq's model, where tla-mc checked 38 million in 60 s. tla-mc rewrites
+  Apalache's TLA+ (`scripts/apa2tlamc.py`): a fold whose result depends on the visiting order can differ
+  from TLC. Run TLC (`quint verify --backend=tlc`) only when the owner asks, or a tla-mc verdict looks wrong.
+- **Run the checks by hand, not in CI**, whenever the model or the code it governs changes, and record
+  the verdicts and distinct states next to the model.
 - **Quint's own trace** of a violation comes from `quint verify` or `quint run`, not from tla-mc.
 
 ## Rebuild the trace prefix
