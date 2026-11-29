@@ -21,7 +21,7 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - The user daemon recovers connected jobs after restart, retains ownerless reservations, negotiates N and N−1, and loads startup config. Service install and uninstall are exercised with an isolated HOME. [code]
 - `maq run` and `maq status` use a per-user daemon with Grant-based admission by declared memory request. [code]
 - The measurement tick drives the pressure gate and updates reservations from the current footprint. [code]
-- The brake freezes newest and resumes oldest with damping on connected jobs. [code]
+- The brake freezes newest and resumes oldest with damping on connected jobs; its threshold comes from a profile (`balanced` by default). [code]
 - The cliff selects a queue victim near the compressor or swap limit and retries the command at the head. [code]
 - A brake or cliff authorization expires after one tick; a paused `maq run` is dropped as a lost client, checked by the Quint model in `models/`. [code]
 - The release scaffold checks `VERSION` and generates the Apple Silicon archive and Homebrew formula locally. [code]

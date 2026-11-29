@@ -44,11 +44,11 @@ fn entry() -> io::Result<i32> {
                 Action::Run { mem, argv } => client::run(&path, mem, &argv).await,
                 Action::Status { json } => client::status(&path, json).await.map(|()| 0),
                 Action::Service { .. } => unreachable!("service runs before the socket runtime"),
-                Action::Daemon => {
+                Action::Daemon { profile } => {
                     let config_path = cli::application_support()?.join("config.toml");
-                    let config = config::Config::load(&config_path).map_err(|error| {
-                        io::Error::other(format!("{}: {error}", config_path.display()))
-                    })?;
+                    let config = config::Config::load(&config_path, profile.as_deref()).map_err(
+                        |error| io::Error::other(format!("{}: {error}", config_path.display())),
+                    )?;
                     daemon::run(&path, config).await.map(|()| 0)
                 }
             }

@@ -14,7 +14,8 @@ code_refs:
 - src/daemon.rs
 - src/queue.rs
 - tests/run_daemon.rs
-last_updated: 2026-11-28
+- scripts/load-test-brake.py
+last_updated: 2026-11-29
 stale_after: 2027-05-28
 ---
 
@@ -32,8 +33,14 @@ The brake must be seen acting on a real Mac; compressible test memory never reac
 ## Gotchas
 - Pressure from processes outside the queue looks the same to nc/c; close other heavy apps first.
 - Do not drive the real cliff on a work machine: macOS stalls rather than killing at random.
+- nc/c can fall from above 1.0 to 0.67 in one or two seconds (2026-11-29, 48 GiB Mac), faster than the brake's 5 s average. A stop on one sample under 0.67 fires before any freeze; the script stops only after 3 s under it.
+- Green is not "no swap": macOS compresses and swaps a hog's colder pages while the level stays green. Compare the trace's compressed and swap columns, not only the colour.
+- Admission comes first: once the queue's budget is full, more hogs wait (`waiting for memory`) and the brake has nothing to do. Hogs large enough to fill the budget in few jobs (5 GiB on 48 GiB) reach the brake; small ones (3 GiB) may not.
+- A freeze lowers nc/c only after the frozen job's memory leaves RAM (about 16 s in the prototype). Watching a resume therefore means tens of seconds of pressure-driven swap; on a work Mac, leave the resume order to the tests.
 
 ## Verify
+
+`scripts/load-test-brake.py` runs the three phases below with safety stops and writes a trace, with the numbers Activity Monitor shows beside nc/c; its docstring and `--help` give the options. Pass `--profile` to test one profile: the stop options must sit between the profile's freeze ratio and the red zone, or the script stops before the brake can act. It is what the 2026-11-29 run used ([issue 4](https://github.com/alvistar/maq/issues/4#issuecomment-7252669770)). The manual steps follow.
 
 On an idle test Mac, build the development binary and start a separate daemon.
 Run this in a shell that stays open for the test.
