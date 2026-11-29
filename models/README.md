@@ -1,8 +1,8 @@
 # Models
 
 The governing models of maq, one Quint model per order between writers that crosses a process or a
-lock (`CLAUDE.md`, "Models"). Write and run them with the `quint-modelling` skill in
-`.claude/skills/quint-modelling/`.
+lock (`CLAUDE.md`, "Models"). Write and run them with the `formal-verification:quint-modelling` skill
+(plugin `formal-verification` of alvistar-skills).
 
 | Model | Governs | Code |
 |---|---|---|
@@ -11,7 +11,7 @@ lock (`CLAUDE.md`, "Models"). Write and run them with the `quint-modelling` skil
 ## Running
 
 ```sh
-../.claude/skills/quint-modelling/scripts/tlamc.sh install   # once per machine
+claude plugin install formal-verification@alvistar-skills    # once; then the skill's tlamc.sh install
 quint typecheck control.qnt                                  # after every edit
 ./check.sh                                                   # every row; exit 1 on a changed verdict
 ```
