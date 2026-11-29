@@ -10,6 +10,13 @@ only at the cliff. The spec is `SPEC.md`; its decisions come from the wayfinder 
 `mise exec -- prek run --all-files && mise exec -- prek run --all-files --hook-stage manual`: the hooks,
 then clippy, the tests, cargo-deny, cargo-machete and osv-scanner, the same two runs as the CI job.
 
+## Models
+
+Formal models live in `models/`: one Quint model per order between writers that crosses a process or a lock,
+listed in `models/README.md` (created with the first model). Write, run and record them with the
+`quint-modelling` skill in `.claude/skills/quint-modelling/`; tla-mc gives the fast exhaustive check, TLC
+the reference. Code that touches such an order checks or extends its model first.
+
 ## Agent skills
 
 ### Issue tracker
