@@ -9,7 +9,7 @@ tags:
 - not yet built
 sources: []
 code_refs: []
-last_updated: 2026-11-28
+last_updated: 2026-11-29
 stale_after: 2027-02-28
 ---
 
@@ -23,13 +23,14 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - The measurement tick drives the pressure gate and updates reservations from the current footprint. [code]
 - The brake freezes newest and resumes oldest with damping on connected jobs. [code]
 - The cliff selects a queue victim near the compressor or swap limit and retries the command at the head. [code]
+- A brake or cliff authorization expires after one tick; a paused `maq run` is dropped as a lost client, checked by the Quint model in `models/`. [code]
 - The release scaffold checks `VERSION` and generates the Apple Silicon archive and Homebrew formula locally. [code]
 
 **Not yet built:**
 - First Homebrew release after `maq run` works and the owner configures tap access. [spec]
 
 **Known issues:**
-- A paused job wrapper can stall brake and cliff actions while its socket stays open. This blocks the first release. [code]
+- None known.
 
 ## Related
 

@@ -154,15 +154,17 @@ Daemon → client:
 | `status_end` | — |
 | `refused` | `message` |
 | `prepare_group` | `serial` |
-| `control_group` | `serial`, `action` (`freeze` or `resume`) |
+| `control_group` | `serial`, `action` (`freeze` or `resume`), `expires` (machine-wide monotonic clock, ns) |
 | `frozen_heartbeat` | `elapsed` (seconds), `position` (in resume order) |
 | `exit_acknowledged` | — |
-| `cliff_kill` | `serial`, `attempt`, `max_attempts` |
+| `cliff_kill` | `serial`, `attempt`, `max_attempts`, `expires` |
 
 `maq run` answers `prepare_group` without signaling. The daemon processes queued lifecycle events
 and rechecks eligibility before authorizing the action with `control_group`. A prepare expires after
-one tick interval. The client applies a matching authorized action to its own group before
-acknowledging it and prints `frozen` or `resumed` on success. `exit_thawed` confirms that SIGCONT
+one tick interval, and so does an authorization: `expires` is one tick after it on the machine-wide
+monotonic clock both processes read. The client applies a matching authorized action to its own group
+before acknowledging it and prints `frozen` or `resumed` on success. It refuses an action it handles at
+or after `expires` and answers `applied: false`. `exit_thawed` confirms that SIGCONT
 released a stopped group for exit.
 
 A matching `cliff_kill` authorizes SIGKILL through the same control exchange. A client
@@ -254,9 +256,15 @@ client the brake cannot establish group identity at delivery. It skips that grou
 freeze reservation while the group lives and continues servicing connected jobs. A reconnecting
 owner thaws its group before redeclaring it.
 
-An authorized action waits for the owning client to acknowledge it. If that client is
-paused with its socket open, further brake and cliff actions wait until it responds or
-disconnects. A pending freeze or resume also delays new grants.
+An authorized action waits one tick for the owning client to acknowledge it, and a pending freeze or
+resume delays new grants for that time. If the client is paused with its socket open, the daemon then
+closes that connection and treats the job as a lost client: an ownerless job that keeps its
+reservation, with a freeze counted as possibly applied, outside brake and cliff selection. The brake,
+the cliff and admission go on with the connected jobs. When the client resumes, it reads what was sent,
+then the end of the connection; it thaws its group and redeclares it. A client paused between its
+expiry check and its signal can still deliver the action late; the model `models/control.qnt` checks
+that this keeps every reservation and the kill interval
+([#7](https://github.com/alvistar/maq/issues/7)).
 
 - **Freeze**: when the 5 s average of nc/c < 1.0, SIGSTOP the newest running job's process group. At
   least 20 s between two freezes. Repeat while the condition holds, until only the oldest runs. When the
@@ -285,7 +293,10 @@ cliff control and an attempt within the configured limit. Ownerless groups keep 
 reservations and remain measured while they live. With no eligible victim, the daemon logs that
 pressure may come from outside the queue or from ownerless groups. The owning client receives
 `cliff_kill` and delivers SIGKILL to its group.
-At least 10 s before the next kill is considered.
+At least 10 s before the next kill is considered. After an expired `cliff_kill` (§10), no other kill is
+considered until its owner redeclares or its group is confirmed empty; that observation starts the 10 s
+again, because the paused client may still deliver the old kill. The brake and admission go on meanwhile
+(owner decision on [#7](https://github.com/alvistar/maq/issues/7)).
 `proc_setpcontrol` is not used in v1.
 
 ## 12. Config

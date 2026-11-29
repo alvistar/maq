@@ -46,3 +46,11 @@ _Avoid_: zombie, lost job
 **Cliff**:
 The point where swap or the memory compressor is nearly full and macOS is about to kill processes; the only point where the queue kills one of its jobs.
 _Avoid_: overdue, timeout
+
+**Authorization**:
+The daemon's order to the `maq run` that owns a job to freeze, resume or kill that job's group; it expires one tick after it is sent, and a `maq run` that has not acknowledged it by then is dropped as a lost client.
+_Avoid_: command, lease
+
+**Held kill**:
+An expired cliff kill that its paused `maq run` may still deliver; the cliff kills no other job until that owner redeclares or the group is gone.
+_Avoid_: pending kill, lock

@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
+use crate::ffi;
 use crate::measurement::{CliffCounters, JobUsage, Pressure, PressureLevel};
 use crate::protocol::{
     DaemonMessage, GroupAction, HEARTBEAT, JobStatus, Reason, RecordedOrder, Redeclaration,
@@ -49,6 +50,8 @@ struct Cliff {
     low_swap: Option<LowSwap>,
     near_at: Option<SystemTime>,
     last_kill: Option<SystemTime>,
+    /// The job of an expired kill: its paused `maq run` may still deliver it (#7).
+    held_kill: Option<JobId>,
 }
 
 struct LowSwap {
@@ -114,6 +117,8 @@ struct Controls {
     rejected: Option<(JobId, GroupAction, SystemTime)>,
     pending: Option<PendingControl>,
     serial: u64,
+    /// Jobs whose connection must close (#7) and whose session channel was full at the last try.
+    closing: Vec<JobId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,8 +190,14 @@ struct PendingControl {
 
 #[derive(Clone, Copy)]
 enum ControlStage {
-    Preparing { since: SystemTime, ready: bool },
-    Authorized { reservation: u64 },
+    Preparing {
+        since: SystemTime,
+        ready: bool,
+    },
+    Authorized {
+        reservation: u64,
+        authorized_at: SystemTime,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -635,6 +646,7 @@ impl Queue {
                 .cliff
                 .last_kill
                 .is_none_or(|at| elapsed(now, at, self.config.cliff_kill_interval))
+            && self.cliff.held_kill.is_none()
             && let Some(id) = self.cliff_target()
         {
             return Some((id, GroupAction::CliffKill));
@@ -662,12 +674,26 @@ impl Queue {
     }
 
     pub(crate) fn advance_control(&mut self, now: SystemTime) {
-        if self
-            .controls
-            .pending
-            .is_some_and(|pending| matches!(pending.stage, ControlStage::Authorized { .. }))
+        let jobs = &self.jobs;
+        self.controls.closing.retain(|id| {
+            jobs.get(id)
+                .is_some_and(|job| job.reply.try_send(DaemonMessage::Close).is_err())
+        });
+        if let Some(id) = self.cliff.held_kill
+            && !self.jobs.contains_key(&id)
         {
-            return;
+            // Its owner redeclared or its group is gone, so the old kill can no longer land.
+            // That observation restarts the kill interval (models/control.qnt, KILL_HOLD).
+            self.cliff.held_kill = None;
+            self.cliff.last_kill = Some(now);
+        }
+        if let Some(pending) = self.controls.pending
+            && let ControlStage::Authorized { authorized_at, .. } = pending.stage
+        {
+            if !elapsed(now, authorized_at, self.config.tick) {
+                return;
+            }
+            self.expire_control(pending, now);
         }
         let desired = self.desired_control(now);
         if let Some(pending) = self.controls.pending {
@@ -678,7 +704,7 @@ impl Queue {
                 && !elapsed(now, since, self.config.tick)
             {
                 if ready {
-                    self.authorize_control(pending);
+                    self.authorize_control(pending, now);
                 }
                 return;
             }
@@ -741,26 +767,46 @@ impl Queue {
         }
     }
 
-    fn authorize_control(&mut self, mut pending: PendingControl) {
+    fn authorize_control(&mut self, mut pending: PendingControl, now: SystemTime) {
         let job = &self.jobs[&pending.id];
+        let tick = u64::try_from(self.config.tick.as_nanos()).unwrap_or(u64::MAX);
+        let expires = ffi::shared_clock().map(|clock| clock.saturating_add(tick));
         let message = if pending.action == GroupAction::CliffKill {
             DaemonMessage::CliffKill {
                 serial: pending.serial,
                 attempt: job.request.attempt,
                 max_attempts: self.config.max_attempts,
+                expires,
             }
         } else {
             DaemonMessage::ControlGroup {
                 serial: pending.serial,
                 action: pending.action,
+                expires,
             }
         };
         if job.reply.try_send(message).is_ok() {
             pending.stage = ControlStage::Authorized {
                 reservation: job.reservation(),
+                authorized_at: now,
             };
             self.controls.pending = Some(pending);
         }
+    }
+
+    // One tick without an acknowledgement: the client is paused with its socket open. Drop
+    // its connection and keep what the action may have done, as for a lost client (#7).
+    fn expire_control(&mut self, pending: PendingControl, now: SystemTime) {
+        if pending.action == GroupAction::CliffKill {
+            self.cliff.held_kill = Some(pending.id);
+        }
+        if let Some(job) = self.jobs.get(&pending.id)
+            && job.reply.try_send(DaemonMessage::Close).is_err()
+        {
+            // A full channel is retried on every later pass until the session takes it.
+            self.controls.closing.push(pending.id);
+        }
+        self.disconnected(pending.id, now);
     }
 
     pub(crate) fn group_controlled(
@@ -777,7 +823,7 @@ impl Queue {
         else {
             return;
         };
-        let ControlStage::Authorized { reservation } = control.stage else {
+        let ControlStage::Authorized { reservation, .. } = control.stage else {
             return;
         };
         self.controls.pending = None;
@@ -796,7 +842,7 @@ impl Queue {
         let Some(control) = self.controls.pending.take_if(|pending| pending.id == id) else {
             return;
         };
-        let ControlStage::Authorized { reservation } = control.stage else {
+        let ControlStage::Authorized { reservation, .. } = control.stage else {
             return;
         };
         // An unacknowledged action may already have reached the kernel. Use
@@ -951,7 +997,7 @@ impl Queue {
                 if let Some(pending) = self.controls.pending.as_mut()
                     && pending.id == id
                     && pending.action == GroupAction::Freeze
-                    && let ControlStage::Authorized { reservation } = &mut pending.stage
+                    && let ControlStage::Authorized { reservation, .. } = &mut pending.stage
                 {
                     // Samples can arrive after dispatch and before signal delivery.
                     // A smaller post-stop sample must not discard that reservation.
@@ -1112,6 +1158,18 @@ mod tests {
         now: SystemTime,
     ) -> mpsc::Receiver<DaemonMessage> {
         request_attempt(queue, id, bytes, now, 1)
+    }
+
+    fn queue_request(now: SystemTime) -> Request {
+        Request {
+            mem: Some(1),
+            enqueued_at: timestamp(now),
+            cwd: std::ffi::OsStr::new("/").into(),
+            argv: vec![std::ffi::OsStr::new("/usr/bin/true").into()],
+            attempt: 1,
+            at_head: false,
+            previous_peak: None,
+        }
     }
 
     fn request_attempt(
@@ -1453,7 +1511,7 @@ mod tests {
             queue.advance_control(at);
             assert!(matches!(
                 client.try_recv(),
-                Ok(DaemonMessage::CliffKill { serial: s, attempt: a, max_attempts: 2 })
+                Ok(DaemonMessage::CliffKill { serial: s, attempt: a, max_attempts: 2, .. })
                     if s == serial && a == attempt
             ));
             let applied = at + Duration::from_secs(1);
@@ -1592,7 +1650,7 @@ mod tests {
         let prepared = prepared(client);
         queue.group_ready(id, prepared);
         queue.advance_control(now);
-        let DaemonMessage::ControlGroup { serial, action } =
+        let DaemonMessage::ControlGroup { serial, action, .. } =
             client.try_recv().expect("brake action")
         else {
             panic!("expected {expected:?}");
@@ -1600,6 +1658,206 @@ mod tests {
         assert_eq!(serial, prepared);
         assert_eq!(action, expected);
         serial
+    }
+
+    fn started_clients(
+        queue: &mut Queue,
+        now: SystemTime,
+        control: GroupControl,
+    ) -> [mpsc::Receiver<DaemonMessage>; 3] {
+        let mut clients = [1, 2, 3].map(|id| request(queue, id, 1, now));
+        queue.admit(now);
+        for (id, client) in (1..).zip(&mut clients) {
+            assert!(matches!(client.try_recv(), Ok(DaemonMessage::Grant { .. })));
+            queue.started(id, 100 + i32::try_from(id).expect("fixture group"), control);
+        }
+        clients
+    }
+
+    // Pressure until the brake authorizes freezing the newest job: (serial, second, authorized at).
+    fn authorize_newest_freeze(
+        queue: &mut Queue,
+        newest: &mut mpsc::Receiver<DaemonMessage>,
+    ) -> (u64, u64, SystemTime) {
+        for second in 1..10 {
+            let at = sample(queue, second, 60);
+            if let Ok(DaemonMessage::PrepareGroup { serial }) = newest.try_recv() {
+                queue.group_ready(3, serial);
+                queue.advance_control(at);
+                assert!(matches!(
+                    newest.try_recv(),
+                    Ok(DaemonMessage::ControlGroup { serial: s, action: GroupAction::Freeze, expires: Some(_) })
+                        if s == serial
+                ));
+                return (serial, second, at);
+            }
+        }
+        panic!("the brake freezes the newest job");
+    }
+
+    // Near the cliff until it authorizes killing the newest job; returns the cliff pass.
+    fn authorize_newest_kill(
+        queue: &mut Queue,
+        newest: &mut mpsc::Receiver<DaemonMessage>,
+        at: SystemTime,
+    ) -> impl Fn(&mut Queue, SystemTime) + use<> {
+        let near = near_cliff();
+        let cliff = move |queue: &mut Queue, at: SystemTime| {
+            queue.observe_cliff(at, Some(near));
+            queue.advance_control(at);
+        };
+        cliff(queue, at);
+        let serial = prepared(newest);
+        queue.group_ready(3, serial);
+        queue.advance_control(at);
+        assert!(matches!(
+            newest.try_recv(),
+            Ok(DaemonMessage::CliffKill { serial: s, expires: Some(_), .. }) if s == serial
+        ));
+        cliff
+    }
+
+    fn is_prepare(client: &mut mpsc::Receiver<DaemonMessage>) -> bool {
+        std::iter::from_fn(|| client.try_recv().ok())
+            .any(|message| matches!(message, DaemonMessage::PrepareGroup { .. }))
+    }
+
+    #[test]
+    fn an_unacknowledged_freeze_expires_drops_its_client_and_frees_the_brake() {
+        let mut queue = Queue::new(Config::default(), 100);
+        let now = sample(&mut queue, 0, 130);
+        let [_, mut middle, mut newest] = started_clients(&mut queue, now, GroupControl::Brake);
+        let (serial, second, authorized) = authorize_newest_freeze(&mut queue, &mut newest);
+        // `maq run` is paused before its acknowledgement (or before it read the action: the
+        // daemon sees the same). The authorization holds for one tick and delays grants.
+        queue.advance_control(authorized + Duration::from_millis(999));
+        assert!(newest.try_recv().is_err());
+        // While it is pending, admission waits with `Reason::Brake` (pressure permitting).
+        assert!(queue.controls.pending.is_some());
+        let expired = authorized + Config::default().tick;
+        queue.advance_control(expired);
+        assert!(matches!(newest.try_recv(), Ok(DaemonMessage::Close)));
+        let brake_holds_admission = queue.controls.pending.is_some()
+            || queue
+                .jobs
+                .values()
+                .any(|job| job.control != GroupControl::None && job.held_by_brake());
+        assert!(
+            !brake_holds_admission,
+            "admission no longer waits for the brake"
+        );
+        let dropped = |queue: &Queue| {
+            let jobs = queue.status(expired);
+            let job = jobs.iter().find(|job| job.id == 3).expect("dropped job");
+            (job.state, job.reservation)
+        };
+        assert_eq!(
+            dropped(&queue),
+            (State::Orphan, 1),
+            "a possible freeze keeps its reservation"
+        );
+        // A late acknowledgement from the dropped connection changes nothing.
+        queue.group_controlled(3, serial, true, expired);
+        assert_eq!(dropped(&queue), (State::Orphan, 1));
+        // The brake goes on with the owned jobs after its freeze interval.
+        let frozen_next = (second + 1..second + 30).any(|seconds| {
+            sample(&mut queue, seconds, 60);
+            matches!(middle.try_recv(), Ok(DaemonMessage::PrepareGroup { .. }))
+        });
+        assert!(frozen_next, "the middle job is frozen next");
+        assert!(newest.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_close_that_finds_a_full_channel_is_retried() {
+        let mut queue = Queue::new(Config::default(), 100);
+        let now = sample(&mut queue, 0, 130);
+        let _clients = [1, 2].map(|id| request(&mut queue, id, 1, now));
+        let (reply, mut newest) = mpsc::channel(8);
+        let filler = reply.clone();
+        queue.request(3, queue_request(now), reply, now);
+        queue.admit(now);
+        for (id, pgid) in [(1, 101), (2, 102), (3, 103)] {
+            queue.started(id, pgid, GroupControl::Brake);
+        }
+        while newest.try_recv().is_ok() {}
+        let (_, _, authorized) = authorize_newest_freeze(&mut queue, &mut newest);
+        while filler.try_send(DaemonMessage::StatusEnd).is_ok() {}
+        let expired = authorized + Config::default().tick;
+        queue.advance_control(expired);
+        let backlog = std::iter::from_fn(|| newest.try_recv().ok()).count();
+        assert_eq!(
+            backlog, 8,
+            "the session was backed up: the first close did not fit"
+        );
+        queue.advance_control(expired + Duration::from_millis(10));
+        assert!(matches!(newest.try_recv(), Ok(DaemonMessage::Close)));
+        queue.advance_control(expired + Duration::from_millis(20));
+        assert!(newest.try_recv().is_err(), "one close only");
+    }
+
+    #[test]
+    fn an_expired_cliff_kill_holds_the_cliff_until_its_group_is_gone() {
+        let start = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 100);
+        queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
+        let [mut oldest, mut middle, mut newest] =
+            started_clients(&mut queue, start, GroupControl::Cliff);
+        let cliff = authorize_newest_kill(&mut queue, &mut newest, start);
+        let expired = start + Config::default().tick;
+        cliff(&mut queue, expired);
+        assert!(matches!(newest.try_recv(), Ok(DaemonMessage::Close)));
+        // A paused `maq run` may still deliver its kill: no other kill while its group may live.
+        for second in 2..=30 {
+            cliff(&mut queue, start + Duration::from_secs(second));
+            assert!(middle.try_recv().is_err(), "second {second}");
+        }
+        queue.reap_orphans(|pgid| pgid != 103);
+        let gone = start + Duration::from_secs(31);
+        cliff(&mut queue, gone);
+        // Seeing the group gone restarts the kill interval.
+        for second in 1..10 {
+            cliff(&mut queue, gone + Duration::from_secs(second));
+            assert!(
+                middle.try_recv().is_err(),
+                "second {second} after the group ended"
+            );
+        }
+        cliff(&mut queue, gone + Config::default().cliff_kill_interval);
+        assert!(is_prepare(&mut middle));
+        assert!(oldest.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_expired_cliff_kill_ends_its_hold_when_the_owner_redeclares() {
+        let start = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::default(), 100);
+        queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
+        let [_, mut middle, mut newest] = started_clients(&mut queue, start, GroupControl::Cliff);
+        let cliff = authorize_newest_kill(&mut queue, &mut newest, start);
+        let mut declaration = running_declaration(103, timestamp(start), 1);
+        declaration.start_order = queue.start_order(3);
+        for second in 1..4 {
+            cliff(&mut queue, start + Duration::from_secs(second));
+        }
+        assert!(matches!(newest.try_recv(), Ok(DaemonMessage::Close)));
+        // `maq run` resumes, reads the end of its connection and redeclares its group.
+        let back = start + Duration::from_secs(4);
+        let (reply, mut returned) = mpsc::channel(8);
+        queue.redeclare(4, declaration, reply, back);
+        assert!(
+            queue.status(back).iter().all(|job| job.id != 3),
+            "the record moved"
+        );
+        cliff(&mut queue, back);
+        // The redeclaration restarts the kill interval.
+        for second in 1..10 {
+            cliff(&mut queue, back + Duration::from_secs(second));
+            assert!(middle.try_recv().is_err(), "second {second}");
+            assert!(!is_prepare(&mut returned), "second {second}");
+        }
+        cliff(&mut queue, back + Config::default().cliff_kill_interval);
+        assert!(is_prepare(&mut middle) || is_prepare(&mut returned));
     }
 
     #[test]

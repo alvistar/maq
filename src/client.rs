@@ -482,7 +482,7 @@ impl RunningJob {
         true
     }
 
-    fn control(&mut self, serial: u64, action: GroupAction) -> bool {
+    fn control(&mut self, serial: u64, action: GroupAction, expires: Option<u64>) -> bool {
         if self
             .prepared
             .take_if(|prepared| *prepared == serial)
@@ -497,6 +497,11 @@ impl RunningJob {
         {
             return false;
         }
+        // Checked last, right before the signal. The daemon treats a late delivery that still
+        // gets through as possible (#7, models/control.qnt).
+        if expires.is_some_and(|expires| ffi::shared_clock().is_none_or(|now| now >= expires)) {
+            return false;
+        }
         let signal = match action {
             GroupAction::Freeze => libc::SIGSTOP,
             GroupAction::Resume => libc::SIGCONT,
@@ -509,10 +514,16 @@ impl RunningJob {
         true
     }
 
-    fn cliff_kill(&mut self, serial: u64, attempt: u32, max_attempts: u32) -> bool {
+    fn cliff_kill(
+        &mut self,
+        serial: u64,
+        attempt: u32,
+        max_attempts: u32,
+        expires: Option<u64>,
+    ) -> bool {
         if attempt != self.attempt
             || attempt > max_attempts
-            || !self.control(serial, GroupAction::CliffKill)
+            || !self.control(serial, GroupAction::CliffKill, expires)
         {
             return false;
         }
@@ -834,12 +845,12 @@ async fn wait_for_child(
                         connected = send_running(session, &ClientMessage::GroupReady { serial }).await;
                     }
                 }
-                Ok(DaemonMessage::ControlGroup { serial, action }) => {
-                    let applied = job.control(serial, action);
+                Ok(DaemonMessage::ControlGroup { serial, action, expires }) => {
+                    let applied = job.control(serial, action, expires);
                     connected = acknowledge_group_control(session, &mut notices, serial, action, applied).await;
                 }
-                Ok(DaemonMessage::CliffKill { serial, attempt: victim_attempt, max_attempts }) => {
-                    let applied = job.cliff_kill(serial, victim_attempt, max_attempts);
+                Ok(DaemonMessage::CliffKill { serial, attempt: victim_attempt, max_attempts, expires }) => {
+                    let applied = job.cliff_kill(serial, victim_attempt, max_attempts, expires);
                     connected = acknowledge_group_control(session, &mut notices, serial, GroupAction::CliffKill, applied).await;
                 }
                 Ok(DaemonMessage::ExitAcknowledged) => {
@@ -947,6 +958,37 @@ mod tests {
     use super::*;
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn an_action_read_after_its_expiry_is_refused_without_a_signal() {
+        let mut command = Command::new("/bin/cat");
+        command.stdin(std::process::Stdio::piped()).process_group(0);
+        let mut child = tokio::process::Command::from(command)
+            .spawn()
+            .expect("fixture child");
+        let _input = child.stdin.take().expect("keep fixture alive");
+        let pgid = i32::try_from(child.id().expect("child PID")).expect("Darwin PID");
+        let mut job = RunningJob {
+            pgid,
+            attempt: 1,
+            frozen: false,
+            exit: Exit::Running,
+            last_control: 0,
+            prepared: None,
+        };
+        // The test clock reads zero: an expiry of zero has passed, one of one has not.
+        assert!(job.prepare(1));
+        assert!(!job.control(1, GroupAction::Freeze, Some(0)));
+        assert!(!job.frozen, "an expired freeze sends no signal");
+        assert!(job.prepare(2));
+        assert!(!job.cliff_kill(2, 1, 2, Some(0)));
+        assert!(matches!(job.exit, Exit::Running));
+        assert!(job.prepare(3));
+        assert!(job.control(3, GroupAction::Freeze, Some(1)));
+        assert!(job.frozen);
+        assert!(job.thaw());
+        child.kill().await.expect("stop fixture");
+    }
 
     #[tokio::test]
     async fn wrapper_signal_cancels_a_cliff_victim_with_a_live_leader() {
