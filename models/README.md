@@ -30,10 +30,13 @@ On 2026-11-29, quint 0.33.1 and tla-mc v0.3.0 on an Apple Silicon Mac, bounds in
 | Invariant | Rules off | Verdict | Distinct states |
 |---|---|---|---|
 | `safe` | none | holds | 1,289,565 |
-| `safe` | `EXPIRY` | counterexample (stall) | 107 |
-| `safe` | `KILL_HOLD` | counterexample (kill spacing) | 8,113 |
+| `safe` | `EXPIRY` | counterexample (stall) | about 50 |
+| `safe` | `KILL_HOLD` | counterexample (kill spacing) | about 8,000 |
 | `safe` | `CLIENT_CHECK` | holds: defence in depth | 1,418,430 |
-| `noLateSignal` | none | counterexample (residual window) | 209 |
+| `noLateSignal` | none | counterexample (residual window) | about 200 |
+
+A "holds" row explores every state, so its count is exact and repeats. A counterexample row stops at
+the first violation the parallel search meets, so its count changes from run to run.
 
 The first version kept an absolute clock bounded at 7 ticks: 38,368,290 distinct states for the
 first row. Replacing every timestamp with a capped age cut that by 30 and removed the bound.

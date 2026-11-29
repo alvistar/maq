@@ -274,10 +274,12 @@ module control {
   // A live group always has a record, so its reservation is held (SPEC §10).
   val reservationHeld = JOBS.forall(j => sys.grp.get(j) == "dead" or sys.rec.get(j).kind != "none")
   // No authorization outlives its expiry: one paused client cannot stall the others (#7).
-  val noStall = not(sys.pend.active and sys.pend.age > EXPIRES_AFTER)
+  // Aging and expiry share one tick, so no state may show a pending action that old.
+  val noStall = not(sys.pend.active and sys.pend.age >= EXPIRES_AFTER)
   // Two queue kills that reach the kernel are at least one cliff interval apart (SPEC §11).
   val killSpacing = not(sys.viol.contains("kill-spacing"))
-  // The daemon never authorizes freezing or killing its oldest running job (SPEC §10, §11).
+  // The daemon never authorizes freezing or killing its oldest running job (SPEC §10, §11). The
+  // targets already leave the oldest out, so no rule switch breaks it: it guards later changes.
   val oldestProtected = not(sys.viol.contains("oldest"))
   // No client applies an action at or after its expiry.
   val noLateSignal = not(sys.viol.contains("late-signal"))
