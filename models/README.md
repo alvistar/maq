@@ -42,5 +42,9 @@ The first version kept an absolute clock bounded at 7 ticks: 38,368,290 distinct
 first row. Replacing every timestamp with a capped age cut that by 30 and removed the bound.
 
 The checker is tla-mc. TLC runs once by hand before a release, on the same rows, to look for a
-divergence (`quint verify --backend=tlc`): same verdicts, same distinct states. The models are not in
+divergence (`quint verify --backend=tlc`): same verdicts, same distinct states.
+
+Before 0.1.0, on 2026-11-29, TLC through `quint verify --backend=tlc` (quint 0.33.1, Temurin 21) gave
+the same five verdicts, and the two "holds" rows the same counts: 1,289,565 and 1,418,430 distinct
+states. Each row ran with its rules set to `false` in a copy of `control.qnt`. The models are not in
 CI: run `./check.sh` by hand when a model or the code it governs changes, and update this table.
