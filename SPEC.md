@@ -21,13 +21,16 @@ Memory budget, Pressure gate, Brake, Cliff, Orphan).
 
 ## 2. What maq promises
 
-1. It starts no job while the pressure gate is closed.
-2. It starts no job whose memory request does not fit the free part of the memory budget.
-3. It never freezes or kills a process started outside the queue, and never the oldest running job.
+1. It grants no job while the pressure gate is closed.
+2. It grants no job whose memory request does not fit the free part of the memory budget.
+3. It freezes and kills only queue jobs. It protects the oldest running job when it authorizes a
+   freeze (§10) or selects a cliff victim (§11).
 4. It kills a job only at the cliff, at most twice per command.
 
-Swap stays possible when processes outside the queue cause it, or when one queue job grows past its
-request. ([macOS go or no-go for dynamic slots](https://github.com/alvistar/guardrails/issues/7))
+Admission is decided when the daemon issues the Grant. The caller can spawn the command after the
+next pressure sample, using the Grant it already holds. Swap stays possible when processes outside
+the queue cause it or when a queue job grows past its request after a Grant. The brake (§10) responds
+when that growth causes memory pressure. ([macOS go or no-go for dynamic slots](https://github.com/alvistar/guardrails/issues/7))
 
 ## 3. Commands
 
@@ -47,22 +50,26 @@ per command: `--mem 12G -- ./rules.sh -j 3` declares the sum of what the script 
 `MAQ_JOB` set, or `CI=true`, runs the command directly, without the daemon.
 
 **Daemon down.** `maq run` retries the socket for 30 s, then exits 125 with
-`maq: daemon not running, run maq service install`. It never runs a command without a grant.
+`maq: daemon did not respond, run maq service install`. It never runs a command without a grant.
 
 **Priority.** If config `nice` > 0, `maq run` applies `setpriority` to the command before exec. Default 0
 (no change). No `taskpolicy`. ([CPU…](https://github.com/alvistar/guardrails/issues/21))
 
 ### `maq status [--json]`
 
-Lists the queue: id, state (`waiting`, `running`, `frozen`, `orphan`), memory request, reservation,
-current footprint, wait time, attempt, cwd, command. `--json` gives the same fields plus `cpu_seconds`
-(user + system time summed over the job's process group, evidence only).
+Lists the queue: id, state (`waiting`, `running`, `frozen`, `orphan`, `lingering`), memory request, reservation,
+current footprint, wait time in milliseconds, attempt, cwd, command. A granted job holds its
+reservation while it waits to report `started`. A cliff victim appears as running while its client
+confirms the group has exited. `--json` gives the same fields plus `cpu_seconds`
+(user + system time summed over the job's process group, evidence only). If the most recent read
+failed, the job keeps its last reservation and the current footprint and CPU time are unavailable.
 
 ### `maq service install | uninstall`
 
 `install` writes `~/Library/LaunchAgents/maq.plist` (label `maq`, `RunAtLoad`, `KeepAlive`, program
 `/opt/homebrew/bin/maq daemon`), loads it, and restarts the daemon if it runs. Idempotent; safe with jobs
-running (§7). `uninstall` unloads and removes the plist. Upgrade: `brew upgrade maq && maq service install`.
+running (§7). `uninstall` unloads and removes the plist. An empty lock file in the user's maq
+support directory serializes the service commands. Upgrade: `brew upgrade maq && maq service install`.
 ([Daemon…](https://github.com/alvistar/guardrails/issues/16))
 
 ### `maq daemon`
@@ -82,10 +89,15 @@ The daemon itself, run by launchd as the user (never root).
 A clash with the command's own codes is accepted; every maq line on stderr starts with `maq:`.
 
 **stderr lines.** One line at each state change with its reason: waiting for memory
-(`maq: waiting for memory: need 6G, 2G free in budget`), waiting for the pressure gate, waiting behind
-the head; granted; frozen; resumed; killed at the cliff; requeued. While waiting or frozen, one heartbeat
-every 60 s (elapsed time, position). Nothing while running normally. At the end, when it applies:
-`maq: peak X > request Y`.
+(`maq: waiting for memory: need 6G, 2G free in budget`), waiting for the pressure gate, waiting for
+the brake, waiting behind the head, or waiting for job measurements after a read fails; granted;
+frozen; resumed; killed at the cliff; requeued. While waiting or frozen, one heartbeat
+every 60 s (elapsed time, position). Nothing while running normally. If stderr is backed up,
+brake control continues and the next available notice reports skipped lines. At the end, when it applies:
+`maq: peak X > request Y`. The reported peak is the highest sampled process-group footprint or
+the command's kernel-recorded lifetime footprint peak, whichever is greater. The warning is best
+effort if the daemon is paused or otherwise misses the client's completion deadline. In that case
+the client uses the command's lifetime peak when available.
 ([Wire protocol…](https://github.com/alvistar/guardrails/issues/20))
 
 ## 5. Signals in `maq run`
@@ -93,10 +105,19 @@ every 60 s (elapsed time, position). Nothing while running normally. At the end,
 For INT, TERM and HUP:
 
 - **Waiting** (also between attempts): send `cancel`, exit 128+n.
+- While waiting for a cliff victim's group to exit, close the session and exit 128+n.
 - **Running:** forward the signal to the command's process group, wait, exit with the command's code.
 - **Frozen:** forward the signal, then SIGCONT so it is delivered; the daemon does not freeze a job that
   is exiting.
-- **Second Ctrl-C** while the command exits: SIGKILL to the group.
+- Before forwarding the first signal, `maq run` declines further brake actions and asks the
+  daemon to mark the job as exiting. It forwards after acknowledgement. If the session fails
+  or the acknowledgement times out, the client closes the control path and forwards locally.
+- A second INT, TERM or HUP addressed to `maq run` while the command exits sends SIGKILL to the group.
+- When the caller owns the foreground of its controlling TTY, `maq run` gives that foreground
+  to the command's process group while it runs. Keyboard Ctrl-C then reaches the command's
+  group directly through the terminal.
+- Ctrl-Z is unsupported in v1. It stops the foreground command, while `maq run` keeps waiting
+  and the job keeps its reservation.
 
 ## 6. Wire protocol
 
@@ -108,38 +129,81 @@ Client → daemon:
 | type | fields |
 |---|---|
 | `hello` | `v` (integer protocol version) |
-| `request` | `mem` (bytes), `enqueued_at`, `cwd`, `argv`, `attempt`, `at_head` |
-| `started` | `pgid` |
-| `redeclare` | `pgid` (absent while waiting), `mem`, `enqueued_at`, `attempt` |
+| `request` | `mem` (bytes, or null or absent to use the default), `enqueued_at` (Unix time in milliseconds), `cwd`, `argv`, `attempt`, `at_head`, `previous_peak` (only on a cliff retry) |
+| `started` | `pgid`, optional `control` for brake actions and `cliff_control` for cliff actions |
+| `group_ready` | `serial` |
+| `group_controlled` | `serial`, `applied` |
+| `exiting` | — |
+| `exit_thawed` | — |
+| `redeclare` | same fields as `request`, plus the known `enqueue_order`; running clients add `pgid`, `started_at` (Unix milliseconds), the known `start_order`, `cliff_control` if supported, and `exiting` when forwarding an exit signal |
 | `done` | `exit`, `peak` |
 | `cancel` | — |
+| `status` | — |
 
 Daemon → client:
 
 | type | fields |
 |---|---|
 | `welcome` | `v` |
+| `accepted` | `mem` (the resolved request in bytes), `enqueue_order`, `previous_peak` (the prior attempt's combined peak on a cliff retry) |
 | `state` | `state`, `reason`, `position`, `need`, `free` (drives the `maq:` lines) |
-| `grant` | — |
-| `frozen` / `resumed` | — |
-| `cliff_kill` | `attempt` |
+| `grant` | `id` (the job id for `MAQ_JOB`), `nice` (the configured priority adjustment) |
+| `started_recorded` | `order` (daemon-recorded order of the running group's start) |
+| `finished` | `peak` (the highest sampled group footprint or the peak reported in `done`) |
+| `status` | `jobs` (entries from the queue snapshot, in display order) |
+| `status_end` | — |
+| `refused` | `message` |
+| `prepare_group` | `serial` |
+| `control_group` | `serial`, `action` (`freeze` or `resume`) |
+| `frozen_heartbeat` | `elapsed` (seconds), `position` (in resume order) |
+| `exit_acknowledged` | — |
+| `cliff_kill` | `serial`, `attempt`, `max_attempts` |
 
-After `cliff_kill`, `maq run` waits for the group to exit, then sends a new `request` with
-`at_head: true` and `attempt: 2`. After a second `cliff_kill` it exits 137.
+`maq run` answers `prepare_group` without signaling. The daemon processes queued lifecycle events
+and rechecks eligibility before authorizing the action with `control_group`. A prepare expires after
+one tick interval. The client applies a matching authorized action to its own group before
+acknowledging it and prints `frozen` or `resumed` on success. `exit_thawed` confirms that SIGCONT
+released a stopped group for exit.
 
-**Versions.** The daemon accepts its own version N and N−1, so clients started before an upgrade can
-re-declare their jobs. Any other version: the client exits 125 with `run maq service install`.
+A matching `cliff_kill` authorizes SIGKILL through the same control exchange. A client
+must advertise both capabilities to receive it. After applying the signal, the client
+waits for the process group to exit. If SIGKILL ended the command, it sends a new
+`request` on the same connection, or a waiting `redeclare` after a lost connection. A command
+that already finished keeps its exit status. The retry preserves the original enqueue time and
+sets `at_head: true` and `attempt: 2`. On the same connection, the daemon completes the prior
+attempt and enqueues the retry before granting any other job against the released reservation.
+When the attempt reaches `max_attempts`, the client reports `done` and exits 137 after the kill.
+
+`argv`, `cwd` and status `command` carry valid UTF-8 as JSON strings and other byte strings as
+`{"hex":"ff"}`. Text status quotes UTF-8 strings and formats byte strings with `b"\xff"` escapes.
+Clients treat an unfamiliar waiting reason as a generic wait.
+
+**Versions.** The daemon accepts its own version N (currently 2) and N−1 and returns the
+negotiated version in `welcome`. Other versions get a refusal and the client exits 125
+with `run maq service install`. Protocol 1 sessions receive only the original `memory` and
+`head` wait reasons, `hex:` strings for non-UTF-8 status fields, and `orphan` for lingering jobs.
+Restart recovery covers restart-capable clients from the first release onward.
 
 **Orphan.** If the socket drops without `done` while the daemon runs, the job becomes an **Orphan**: it
-keeps its reservation while its process group has processes; the brake and the cliff treat it like any
-job; nobody requeues it.
+keeps its reservation and remains measured while its process group has processes. If the direct
+command exits and leaves other processes in its group, `maq run` returns the command's status and the
+daemon shows the job as **lingering**. Neither state is requeued. The brake and cliff skip their
+ownerless groups. A recorded freeze and reservation stay until the group is confirmed empty.
 
 ## 7. Restart without a state file
 
-The daemon keeps no state on disk. When the socket drops, each `maq run` reconnects (30 s retry) and
-sends `redeclare`. A freshly started daemon waits `restart_wait` (5 s) before any new admission; waiting
-jobs keep their place by `enqueued_at`. Accepted gap: a command whose `maq run` died with SIGKILL during
-the restart runs on unseen.
+The daemon keeps no queue state on disk. When the socket drops, each `maq run` has 30 s to connect
+and get its `redeclare` accepted. A freshly started daemon waits `restart_wait` (5 s) before any new
+admission. Waiting jobs keep their place by `enqueued_at` and retain their recorded order when
+timestamps tie. A live client thaws its group on disconnect and redeclares it with its resolved
+memory request. The daemon measures restored jobs before granting against their reservations.
+A restored group whose client never received a recorded start order remains measured and
+reserved. Brake and cliff control require a known start order.
+
+An empty advisory lock file serializes socket ownership and lets a replacement safely reclaim a
+socket after an abrupt exit. Accepted gap: groups with no reconnecting owner run on unseen after
+daemon restart. This includes Orphans and lingering groups whose owner was already gone or whose
+direct command exits before the owner can reconnect.
 
 ## 8. Measurement (one tick per second)
 
@@ -150,10 +214,13 @@ Each tick reads:
 - **Pressure level**: `kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical).
 - **Footprint per job**: `proc_listpids` filtered by each job's pgid, `proc_pid_rusage` →
   `ri_phys_footprint` summed (and `ri_user_time + ri_system_time` for `cpu_seconds`). Only queue jobs;
-  no scan of other processes.
+  no scan of other processes. A process running under another UID is unavailable to the daemon's
+  counter reader. Status marks the job's footprint and CPU time unavailable, and admission waits for
+  a readable sample or for the job to finish.
 - **Cliff counters**: `vm.compressor.segment.total` / `.limit`,
   `vm.compressor_segment_pages_compressed` / `_limit`, `vm.swapusage`, free disk on `/System/Volumes/VM`.
-  The daemon logs their deltas so the margin in seconds can be tuned later.
+  The daemon logs their deltas so the margin in seconds can be tuned later. If the log sink stalls,
+  admission keeps running and the next report identifies the gap covered by its delta.
 
 ([Admission parameters…](https://github.com/alvistar/guardrails/issues/17),
 [cliff signal](https://github.com/alvistar/guardrails/issues/18))
@@ -161,12 +228,15 @@ Each tick reads:
 ## 9. Admission
 
 - **Reservation** of a job = max(memory request, current footprint) while running; a frozen job keeps
-  its reservation. The sum of reservations never exceeds the **memory budget**.
+  its reservation. A grant never takes the sum of reservations over the **memory budget**. A running
+  job can grow past that budget after its grant. The daemon issues no further grants, including
+  zero-byte requests, while measured reservations exceed the budget.
 - **Memory budget**: `budget`, default 50 % of physical RAM (24 GiB on 48 GiB); an absolute value
   overrides.
 - **Pressure gate**: closes when nc/c < 1.0; reopens when nc/c > 1.25 for 10 s; always closed at
   pressure level 4.
-- **Order.** Frozen jobs resume before any new admission. Then the head of the queue (oldest
+- **Order.** Frozen jobs with a connected owner resume before any new admission. An ownerless group
+  keeps its reservation. Then the head of the queue (oldest
   `enqueued_at`, `at_head` requests first) starts if its request fits. A later job may start before the
   head when its request fits, but only while the head has waited less than **T** (10 min); after T
   nothing starts until the head fits.
@@ -175,13 +245,26 @@ Each tick reads:
 
 ## 10. Brake
 
-On queue jobs only (running and orphan), never the oldest running job.
+On queue jobs only. The daemon protects its oldest job in the running phase when it authorizes a
+freeze. Orphan and lingering records keep their reservations outside that selection.
+The owning client delivers the signal while it still holds the command's unreaped leader.
+The condition can change after authorization while the action is crossing the socket.
+The daemon selects groups by the order in which their starts were recorded. Without an owning
+client the brake cannot establish group identity at delivery. It skips that group, keeps any
+freeze reservation while the group lives and continues servicing connected jobs. A reconnecting
+owner thaws its group before redeclaring it.
+
+An authorized action waits for the owning client to acknowledge it. If that client is
+paused with its socket open, further brake and cliff actions wait until it responds or
+disconnects. A pending freeze or resume also delays new grants.
 
 - **Freeze**: when the 5 s average of nc/c < 1.0, SIGSTOP the newest running job's process group. At
   least 20 s between two freezes. Repeat while the condition holds, until only the oldest runs. When the
   oldest runs alone, the brake does nothing.
-- **Resume**: when nc/c > 1.25 for the job's calm time (10 s), SIGCONT the oldest frozen job; one at a
+- **Resume**: when nc/c > 1.25 for the job's calm time (10 s), SIGCONT the frozen job that started first; one at a
   time, at least 20 s between two resumes.
+- **Last runner.** If no queue job is running, immediately resume the oldest frozen job that has an
+  owning client. The calm time and resume interval apply again once a job is running.
 - **Damping**: a job frozen again within 5 min of its resume doubles its calm time: 10, 20, 40, 80, at
   most 160 s. The counter resets after 5 min running without a freeze.
 
@@ -196,15 +279,20 @@ On queue jobs only (running and orphan), never the oldest running job.
 - free swap + free disk on `/System/Volumes/VM` < 8 GiB;
 - free swap < 256 MiB for more than 15 s with total swap not growing.
 
-**Victim**, in order: the frozen job that started most recently; else the newest running job, never the
-oldest; else nobody, and the daemon logs that the cliff comes from outside the queue. SIGKILL to the
-victim's process group, `cliff_kill` to its client. At least 10 s before the next kill is considered.
+**Victim**, in order: the newest frozen job, then the newest running job. The oldest running job
+with a live owner stays protected. Eligible victims have a connected owning client that supports
+cliff control and an attempt within the configured limit. Ownerless groups keep their
+reservations and remain measured while they live. With no eligible victim, the daemon logs that
+pressure may come from outside the queue or from ownerless groups. The owning client receives
+`cliff_kill` and delivers SIGKILL to its group.
+At least 10 s before the next kill is considered.
 `proc_setpcontrol` is not used in v1.
 
 ## 12. Config
 
 `~/Library/Application Support/maq/config.toml`; every key optional, its default in the binary; read at
-daemon start (`maq service install` restarts it).
+daemon start (`maq service install` restarts it). Unknown keys and invalid values fail startup.
+Memory strings use integer `G` or `M` units. Durations use integer `s`, `m` or `h` units.
 
 | key | default |
 |---|---|

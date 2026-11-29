@@ -12,6 +12,10 @@ sources: []
 code_refs:
 - .pre-commit-config.yaml
 - Cargo.toml
+- src/daemon.rs
+- src/queue.rs
+- src/ffi.rs
+- tests/run_daemon.rs
 last_updated: 2026-11-28
 ---
 
@@ -24,7 +28,15 @@ last_updated: 2026-11-28
 
 ## Structure
 
-[TO BE DETERMINED — populate after first implementation]
+The daemon event loop owns the Queue and its reservations. Socket sessions send
+messages to that loop and receive replies, so command I/O cannot hold the queue
+while admission runs. Keep state changes in the owner and pass the clock into
+admission so tests can exercise exact boundaries without sleeping.
+
+The client owns the subprocess and terminal. Exercise lifecycle behavior through
+the binary on an isolated socket, and test admission separately with a fake clock.
+Keep direct operating-system calls in the FFI module. The native CI job covers
+socket and process behavior, and the Miri job exercises the pure admission logic.
 
 ## Patterns
 
@@ -36,7 +48,8 @@ last_updated: 2026-11-28
 - [ ] The knowledge gate is green — at the START of the work as a baseline, and now.
       Every concept this work proved wrong is fixed (read-repair); `knowledge/` is never
       "out of scope" for the gate.
-- [ ] No code path freezes or kills the oldest running job, or a process outside the queue.
+- [ ] Brake authorization and cliff victim selection protect the oldest running job. All
+      group signals for the brake and cliff are restricted to queue jobs.
 - [ ] No code path starts a command without a grant (daemon down means exit 125).
 - [ ] A behaviour change that differs from `SPEC.md` updates `SPEC.md` in the same change.
 - [ ] Exit codes and `maq:` lines match `SPEC.md` section 4.
