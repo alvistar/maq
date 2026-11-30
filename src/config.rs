@@ -396,6 +396,11 @@ nice = 0
     }
 
     #[test]
+    fn a_bad_profile_key_fails_even_when_the_command_line_names_one() {
+        assert!(Config::parse("profile = \"turbo\"", Some(Profile::Cautious)).is_err());
+    }
+
+    #[test]
     fn a_freeze_ratio_at_or_above_the_resume_ratio_fails_startup() {
         assert!(Config::parse("freeze_ratio = 1.25", None).is_err());
         assert!(Config::parse("freeze_ratio = 0.0", None).is_err());

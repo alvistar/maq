@@ -81,7 +81,7 @@ support directory serializes the service commands. Upgrade: `brew upgrade maq &&
 ### `maq daemon [--profile <name>]`
 
 The daemon itself, run by launchd as the user (never root). `--profile` chooses the profile (§12) and wins
-over the config's `profile` key; an unknown name is a usage error.
+over the config's `profile` key; an unknown name is a usage error. An invalid `profile` key in the file still fails startup.
 
 ## 4. Exit codes and stderr of `maq run`
 
