@@ -45,15 +45,29 @@ pub(crate) enum Action {
         /// The profile; it wins over the config's `profile` key.
         #[arg(long, value_enum)]
         profile: Option<Profile>,
+        /// The log file the daemon caps; it wins over the config's `log_file` key.
+        #[arg(long, value_name = "PATH", value_parser = crate::config::log_file_form)]
+        log: Option<PathBuf>,
     },
 }
 
-#[derive(Clone, Copy, Subcommand)]
+#[derive(Subcommand)]
 pub(crate) enum Service {
     /// Write the plist and (re)load the service.
-    Install,
+    Install {
+        /// The daemon's log file, absolute or under ~/; it wins over the config's `log_file`.
+        #[arg(long, value_name = "PATH", value_parser = crate::config::log_file_form)]
+        log: Option<PathBuf>,
+        /// Delete the log at a path the new plist no longer names, without asking.
+        #[arg(long)]
+        purge: bool,
+    },
     /// Unload the service and remove the plist.
-    Uninstall,
+    Uninstall {
+        /// Delete the daemon's log too, without asking.
+        #[arg(long)]
+        purge: bool,
+    },
 }
 
 /// What the command line asks for, or the text and exit code to end with: help and version
@@ -96,6 +110,22 @@ pub(crate) fn diagnostic(message: impl Display) {
     for line in message.to_string().lines() {
         let _ = writeln!(stderr, "maq: {line}");
     }
+}
+
+/// Asks on the terminal whether to delete a log maq no longer writes; `None` without a terminal.
+pub(crate) fn confirm_delete(log: &std::path::Path) -> Option<bool> {
+    use std::io::{BufRead as _, IsTerminal as _};
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return None;
+    }
+    eprint!(
+        "maq: delete the daemon's old log {} and {}.1? [y/N] ",
+        log.display(),
+        log.display()
+    );
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer).ok()?;
+    Some(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
 pub(crate) fn socket_path() -> io::Result<PathBuf> {

@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: The daemon logs to one file, written less and capped in place
-description: Under the LaunchAgent the daemon's stderr is ~/Library/Logs/maq/daemon.log; the daemon writes every tick only while armed and truncates the file in place past a cap, with no rename rotation, no os_log and no logging crate.
+description: Under the LaunchAgent the daemon's stderr is one log file (log_file, by default ~/Library/Logs/maq/daemon.log); the daemon writes every tick only while armed and truncates the file in place past a cap, with no rename rotation, no os_log and no logging crate.
 status: stable
 date: 2026-11-29
 tags:
@@ -35,6 +35,8 @@ Chosen option: one file, written less and capped in place (owner, 2026-11-29), b
 - The diagnostics thread stays behind a bounded channel with `try_send`; a lost line is counted as `skipped`, a line left out on purpose never is, and each delta names its span.
 - A changed plist needs `bootout` then `bootstrap`: `kickstart -k` restarts the definition launchd already holds (verified). After `bootout` nothing is loaded and `KeepAlive` cannot help, so `install` retries `bootstrap` and fails loudly.
 - The cap truncates only when fd 2 is the file at the service's log path (same device and inode), so a terminal or a redirect is never truncated.
+- The path and the policy's sizes are `log_*` config keys (owner, 2026-11-30). launchd opens the path the plist names, so `install` resolves it once (`--log`, then `log_file`) and writes it twice: as `StandardErrorPath` and as the daemon's `--log`, the path the cap compares fd 2 against. A `log_file` edited later changes nothing until the next `install`.
+- maq deletes a log only on a yes at the terminal or with `--purge`: a log is most wanted right after something went wrong, which is when someone reinstalls or uninstalls.
 
 ## Related
 - [state](/project/state.md) — the working line this decision backs

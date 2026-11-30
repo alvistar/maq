@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -127,6 +127,17 @@ pub(crate) struct Config {
     pub(crate) max_attempts: u32,
     #[config(default = 0)]
     pub(crate) nice: u8,
+    /// The daemon's log, absolute or under `~/`; `maq service install` writes it into the plist.
+    #[config(default = "~/Library/Logs/maq/daemon.log", deserialize_with = parse_log_file)]
+    pub(crate) log_file: PathBuf,
+    #[config(default = "20M", deserialize_with = parse_memory)]
+    pub(crate) log_max_size: u64,
+    #[config(default = "30s", deserialize_with = parse_duration)]
+    pub(crate) log_ring: Duration,
+    #[config(default = "60s", deserialize_with = parse_duration)]
+    pub(crate) log_snapshot_interval: Duration,
+    #[config(default = 0.5)]
+    pub(crate) log_arm_compressor_ratio: f64,
 }
 
 /// Built once: the client reads `tick` from it on every send and signal.
@@ -155,13 +166,22 @@ impl Config {
 }
 
 impl Config {
-    /// `profile` names the profile chosen on the command line; it wins over the config's key.
-    pub(crate) fn load(path: &Path, profile: Option<Profile>) -> io::Result<Self> {
+    /// The log file with `~/` expanded: launchd expands neither `~` nor `$HOME`.
+    pub(crate) fn log_path(&self, home: &Path) -> PathBuf {
+        expand_log_file(&self.log_file, home)
+    }
+
+    /// `profile` and `log_file` come from the command line; they win over the config's keys.
+    pub(crate) fn load(
+        path: &Path,
+        profile: Option<Profile>,
+        log_file: Option<PathBuf>,
+    ) -> io::Result<Self> {
         const MAX_CONFIG_BYTES: u64 = 64 * 1024;
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Self::parse("", profile);
+                return Self::parse_with("", profile, log_file);
             }
             Err(error) => return Err(error),
         };
@@ -170,7 +190,7 @@ impl Config {
         if text.len() as u64 > MAX_CONFIG_BYTES {
             return Err(io::Error::other("config exceeds 64 KiB"));
         }
-        Self::parse(&text, profile)
+        Self::parse_with(&text, profile, log_file)
     }
 
     /// The thresholds every brake test before the profiles was written against.
@@ -182,11 +202,20 @@ impl Config {
     /// Layers, highest first: the command line's profile, the file, the profile's keys, the
     /// defaults. The file is read on its own first, because its `profile` picks the third layer.
     fn parse(text: &str, profile: Option<Profile>) -> io::Result<Self> {
+        Self::parse_with(text, profile, None)
+    }
+
+    fn parse_with(
+        text: &str,
+        profile: Option<Profile>,
+        log_file: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let file: ConfigLayer = toml::from_str(text).map_err(io::Error::other)?;
         let profile = profile.or(file.profile).unwrap_or_default();
         let config = Self::builder()
             .layer(ConfigLayer {
                 profile: Some(profile),
+                log_file,
                 ..ConfigLayer::empty()
             })
             .layer(file)
@@ -214,11 +243,45 @@ impl Config {
             Some("max_attempts must be positive")
         } else if config.nice > 19 {
             Some("nice must be between 0 and 19")
+        } else if config.log_max_size < MIB {
+            Some("log_max_size must be at least 1M")
+        } else if config.log_ring < config.tick || config.log_ring > MAX_LOG_RING {
+            Some("log_ring must be at least one tick and at most 10m")
+        } else if config.log_snapshot_interval < config.tick {
+            Some("log_snapshot_interval must be at least one tick")
+        } else if !(0.0 < config.log_arm_compressor_ratio && config.log_arm_compressor_ratio <= 1.0)
+        {
+            Some("log_arm_compressor_ratio must be in (0, 1]")
         } else {
             None
         };
         invalid.map_or(Ok(config), |message| Err(io::Error::other(message)))
     }
+}
+
+/// The ring is held in memory, one sample per tick.
+const MAX_LOG_RING: Duration = Duration::from_mins(10);
+
+/// A log path as written: absolute, or `~/` followed by a path under the home directory.
+pub(crate) fn log_file_form(value: &str) -> Result<PathBuf, &'static str> {
+    let under_home = value
+        .strip_prefix("~/")
+        .is_some_and(|rest| !rest.is_empty());
+    let names_a_file = !value.ends_with('/') && Path::new(value).file_name().is_some();
+    if (under_home || value.starts_with('/')) && names_a_file {
+        Ok(PathBuf::from(value))
+    } else {
+        Err("expected a file path, absolute or starting with ~/")
+    }
+}
+
+fn expand_log_file(path: &Path, home: &Path) -> PathBuf {
+    path.strip_prefix("~")
+        .map_or_else(|_| path.to_path_buf(), |rest| home.join(rest))
+}
+
+fn parse_log_file<'de, D: Deserializer<'de>>(input: D) -> Result<PathBuf, D::Error> {
+    log_file_form(&String::deserialize(input)?).map_err(de::Error::custom)
 }
 
 fn parse_budget<'de, D: Deserializer<'de>>(input: D) -> Result<Budget, D::Error> {
@@ -299,6 +362,11 @@ cliff_stuck_swap_for = "15s"
 cliff_kill_interval = "10s"
 max_attempts = 2
 nice = 0
+log_file = "~/Library/Logs/maq/daemon.log"
+log_max_size = "20M"
+log_ring = "30s"
+log_snapshot_interval = "60s"
+log_arm_compressor_ratio = 0.5
 "#;
         for input in ["", defaults] {
             let parsed = Config::parse(input, None).expect("valid config");
@@ -398,6 +466,71 @@ nice = 0
     #[test]
     fn a_bad_profile_key_fails_even_when_the_command_line_names_one() {
         assert!(Config::parse("profile = \"turbo\"", Some(Profile::Cautious)).is_err());
+    }
+
+    #[test]
+    fn the_log_settings_default_to_the_policy_of_issue_18() {
+        let config = Config::parse("", None).expect("valid config");
+        assert_eq!(
+            config.log_file,
+            PathBuf::from("~/Library/Logs/maq/daemon.log")
+        );
+        assert_eq!(config.log_max_size, 20 * MIB);
+        assert_eq!(config.log_ring, Duration::from_secs(30));
+        assert_eq!(config.log_snapshot_interval, Duration::from_secs(60));
+        assert!((config.log_arm_compressor_ratio - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn the_log_file_is_absolute_or_under_home() {
+        let home = Path::new("/Users/someone");
+        for (written, resolved) in [
+            ("/var/log/maq.log", "/var/log/maq.log"),
+            ("~/logs/maq.log", "/Users/someone/logs/maq.log"),
+        ] {
+            let config = Config::parse(&format!("log_file = \"{written}\""), None).expect(written);
+            assert_eq!(config.log_path(home), PathBuf::from(resolved));
+        }
+        for invalid in [
+            "maq.log",
+            "logs/maq.log",
+            "~someone/maq.log",
+            "~",
+            "",
+            "/",
+            "~/",
+            "~//",
+            "/tmp/",
+            "/tmp/..",
+        ] {
+            assert!(
+                Config::parse(&format!("log_file = \"{invalid}\""), None).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_range_log_settings_fail_startup() {
+        for invalid in [
+            "log_max_size = \"512K\"",
+            "log_max_size = \"0M\"",
+            "log_ring = \"0s\"",
+            "tick = \"2s\"\nlog_ring = \"1s\"",
+            "log_ring = \"11m\"",
+            "log_snapshot_interval = \"0s\"",
+            "log_arm_compressor_ratio = 0.0",
+            "log_arm_compressor_ratio = 1.5",
+        ] {
+            assert!(Config::parse(invalid, None).is_err(), "{invalid}");
+        }
+        for valid in [
+            "log_max_size = \"1M\"",
+            "log_ring = \"10m\"",
+            "log_arm_compressor_ratio = 1.0",
+        ] {
+            Config::parse(valid, None).expect(valid);
+        }
     }
 
     #[test]

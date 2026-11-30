@@ -79,6 +79,16 @@ The gate is always closed at macOS pressure level 4 (critical), whatever the rat
 |---|---|---|
 | `nice` | `0` | When above 0, `maq run` sets the command's nice value to this (`setpriority`) before it starts, so it yields the CPU to other work. |
 
+## Log
+
+| Key | Default | Meaning |
+|---|---|---|
+| `log_file` | `"~/Library/Logs/maq/daemon.log"` | The daemon's log: an absolute path or one starting with `~/`. `maq service install` writes it into the plist, so run it again after a change; `maq service install --log <path>` wins over it. |
+| `log_max_size` | `"20M"` | Past this size the daemon moves the log's tail to `<log_file>.1` and starts the log again. |
+| `log_ring` | `"30s"` | How much history before the Mac came under strain the log writes when it does. |
+| `log_snapshot_interval` | `"60s"` | How often a calm Mac still gets a pressure and cliff snapshot. |
+| `log_arm_compressor_ratio` | `0.5` | A compressor counter over this share of its limit makes the log write every tick. |
+
 ## Checks
 
 - `tick`, `gate_close_window` and `freeze_avg_window` must be positive.
@@ -89,6 +99,9 @@ The gate is always closed at macOS pressure level 4 (critical), whatever the rat
 - `cliff_compressor_ratio` must be in (0, 1].
 - `max_attempts` must be positive.
 - `nice` must be from 0 to 19.
+- `log_file` must be absolute or start with `~/`; `log_max_size` at least `"1M"`; `log_ring` from
+  one `tick` to `"10m"`; `log_snapshot_interval` at least one `tick`; `log_arm_compressor_ratio`
+  in (0, 1].
 - A duration must fit in 32-bit seconds; `budget` must be positive.
 
 ## Example

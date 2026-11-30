@@ -9,9 +9,6 @@ use std::time::SystemTime;
 
 use crate::cli::diagnostic;
 
-/// Past this size the daemon moves its log to `daemon.log.1` and starts it again.
-pub(crate) const CAP: u64 = 20 * 1024 * 1024;
-
 /// UTC wall-clock time to the millisecond, so a line in the file can measure a margin.
 pub(crate) fn stamp(at: SystemTime) -> String {
     let since = at
@@ -39,27 +36,32 @@ pub(crate) fn stamp(at: SystemTime) -> String {
     )
 }
 
-/// The diagnostics writer: each message goes to stderr, and stderr stays under `CAP` when it is
-/// the service's log file.
+/// The diagnostics writer: each message goes to stderr, and stderr stays under `limit` when it
+/// is the service's log file.
 pub(crate) struct Writer {
     stderr: Option<File>,
     path: Option<PathBuf>,
+    limit: u64,
 }
 
 impl Writer {
-    pub(crate) fn new(path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(path: Option<PathBuf>, limit: u64) -> Self {
         let stderr = io::stderr()
             .as_fd()
             .try_clone_to_owned()
             .ok()
             .map(File::from);
-        Self { stderr, path }
+        Self {
+            stderr,
+            path,
+            limit,
+        }
     }
 
     pub(crate) fn write(&self, message: impl std::fmt::Display) {
         diagnostic(message);
         if let (Some(stderr), Some(path)) = (&self.stderr, &self.path)
-            && let Err(error) = cap(stderr, path, CAP)
+            && let Err(error) = cap(stderr, path, self.limit)
         {
             diagnostic(format_args!(
                 "{} could not cap {}: {error}",
@@ -70,19 +72,23 @@ impl Writer {
     }
 }
 
-/// Writes the error that stopped the daemon. launchd restarts a failing daemon again and
-/// again, so this line goes through the cap as well.
-pub(crate) fn startup_failure(error: &io::Error) {
-    let path = crate::cli::home()
-        .ok()
-        .map(|home| crate::service::log_path(&home));
+/// Writes the error that stopped the daemon to `path`, the log the plist names. launchd
+/// restarts a failing daemon again and again, so this line goes through the cap as well.
+pub(crate) fn startup_failure(error: &io::Error, path: Option<PathBuf>) {
     let at = stamp(SystemTime::now());
     let lines: Vec<_> = error
         .to_string()
         .lines()
         .map(|line| format!("{at} {line}"))
         .collect();
-    Writer::new(path).write(lines.join("\n"));
+    Writer::new(path, crate::config::Config::default().log_max_size).write(lines.join("\n"));
+}
+
+/// The file that holds a log's tail after a cap: `<log>.1`, whatever the log's name.
+pub(crate) fn previous_file(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
 }
 
 /// When `stderr` is the file at `path` and has grown past `limit`, copy its last `limit` bytes
@@ -117,7 +123,7 @@ pub(crate) fn cap(stderr: &File, path: &Path, limit: u64) -> io::Result<bool> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut previous = tempfile::NamedTempFile::new_in(directory)?;
     previous.write_all(&tail)?;
-    previous.persist(path.with_extension("log.1"))?;
+    previous.persist(previous_file(path))?;
     stderr.set_len(0)?;
     Ok(true)
 }
@@ -157,7 +163,7 @@ mod tests {
         log.write_all(&[b'x'; 100]).expect("write past the cap");
         log.write_all(b"\nlast old line\n").expect("write");
         assert!(cap(&log, &path, 100).expect("over the cap"));
-        let previous = fs::read_to_string(path.with_extension("log.1")).expect("previous log");
+        let previous = fs::read_to_string(previous_file(&path)).expect("previous log");
         assert!(previous.len() <= 100, "{previous}");
         assert!(previous.ends_with("last old line\n"), "{previous}");
         assert!(!previous.contains("old line one"), "{previous}");
@@ -174,6 +180,18 @@ mod tests {
         other.write_all(&[b'x'; 200]).expect("write");
         assert!(!cap(&other, &path, 100).expect("not the log"));
         assert_eq!(other.metadata().expect("metadata").len(), 200);
-        assert!(!path.with_extension("log.1").exists());
+        assert!(!previous_file(&path).exists());
+    }
+
+    #[test]
+    fn the_previous_file_appends_1_to_any_log_name() {
+        for name in ["maq.txt", "maq"] {
+            let dir = tempfile::tempdir().expect("log directory");
+            let path = dir.path().join(name);
+            let mut log = append(&path);
+            log.write_all(&[b'x'; 200]).expect("write past the cap");
+            assert!(cap(&log, &path, 100).expect("over the cap"));
+            assert!(dir.path().join(format!("{name}.1")).exists(), "{name}");
+        }
     }
 }
