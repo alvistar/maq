@@ -1,6 +1,6 @@
 # maq
 
-The machine-wide queue for long commands on one Mac, and its client `q` in `alvistar/guardrails`.
+The machine-wide queue for long commands on one Mac.
 
 ## Queue
 

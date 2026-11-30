@@ -11,14 +11,14 @@ sources: []
 code_refs:
 - SPEC.md
 - src/main.rs
-last_updated: 2026-11-28
+last_updated: 2026-11-30
 ---
 
 # Architecture
 
 ## System Overview
 
-A caller runs `q --mem 6G -- cmd` (client in `alvistar/guardrails`) → `maq run` connects to the daemon's Unix socket and queues a memory request → the daemon grants it when the request fits the memory budget and the pressure gate is open → `maq run` starts the command itself in a new process group and reports the pgid → each 1 s tick the daemon reads nc/c, the pressure level, the footprint of each job's group and the cliff counters → under pressure it freezes the newest job; at the cliff it kills one and `maq run` requeues it at the head → `maq run` exits with the command's code. The full contract is `SPEC.md`.
+A caller runs `maq run --mem 6G -- cmd` → `maq run` connects to the daemon's Unix socket and queues a memory request → the daemon grants it when the request fits the memory budget and the pressure gate is open → `maq run` starts the command itself in a new process group and reports the pgid → each 1 s tick the daemon reads nc/c, the pressure level, the footprint of each job's group and the cliff counters → under pressure it freezes the newest job; at the cliff it kills one and `maq run` requeues it at the head → `maq run` exits with the command's code. The full contract is `SPEC.md`.
 
 ## Key Components
 
@@ -38,7 +38,7 @@ A caller runs `q --mem 6G -- cmd` (client in `alvistar/guardrails`) → `maq run
 - No per-process-tree memory cap: macOS has none; maq only freezes and kills.
 - No Linux support; CI and Linux developers run commands directly.
 - No CPU limit in admission.
-- `q` and its install by `q-setup` live in `alvistar/guardrails`.
+- No client besides `maq run`: callers invoke it directly (`SPEC.md` §13).
 
 ## Related
 

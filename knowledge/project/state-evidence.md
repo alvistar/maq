@@ -25,7 +25,6 @@ stale_after: 2027-02-28
 - 2026-11-29: tag `v0.1.0` ran the release workflow green on every job (run 46248324673): the GitHub release holds `maq-aarch64-apple-darwin.tar.xz`, its checksum and `maq.rb`, and the job committed `Formula/maq.rb` to `alvistar/homebrew-tap`. TLC agreed with tla-mc on every row of `models/control.qnt` before the tag. `brew install alvistar/tap/maq` was not run on a clean Mac. The workflow patch is in [regenerate-release-workflow](/playbooks/regenerate-release-workflow.md). The README and `docs/` examples were run against a private daemon (isolated `HOME` and `MAQ_SOCKET`) on the same day. 2026-11-30: tag `v0.2.0` ran the same workflow green (run 46391162527), and the tap's `maq.rb` moved to 0.2.0.
 
 **Not yet built:**
-- The remaining v1 work is specified in `SPEC.md` from the wayfinder map in `alvistar/guardrails` (issue 3, closed tickets 7–21): the `q` client's new form, which waits on the release.
 - Unmeasured numbers to tune after v1 runs: the cliff margin in seconds, whether 90 % compressor ratio is early enough, the 1.25 / 10 s gate and resume values, whether the `balanced` and `packed` profiles stay out of the red zone on other Macs and real builds (one run each on 2026-11-29 never went below nc/c 0.64: [profiles](https://github.com/alvistar/maq/issues/14), [cliff signal](https://github.com/alvistar/guardrails/issues/18), [brake parameters](https://github.com/alvistar/guardrails/issues/19)).
 
 **Known issues:**
