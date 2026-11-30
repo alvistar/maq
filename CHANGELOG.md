@@ -7,6 +7,15 @@ and maq uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `maq --help`, `maq <command> --help` and `maq --version` print to stdout and exit 0; a usage error still exits 125 with every line prefixed `maq:`, now with clap's reason and usage. An unknown `--profile` is a usage error.
+- An error in `config.toml` names its line and column. An invalid `profile` key fails startup even when `--profile` overrides it.
+
+### Fixed
+
+- Under the LaunchAgent the daemon's log, startup errors included, now reaches `~/Library/Logs/maq/daemon.log` instead of being discarded. Each line carries a UTC time; a calm Mac gets a snapshot a minute, and every tick is written while memory is under strain, with the 30 seconds before it. The file is capped at 20 MiB plus `daemon.log.1`. `maq service install` reloads a changed plist (#18).
+
 ## [0.1.0] - 2026-11-29
 
 ### Added
