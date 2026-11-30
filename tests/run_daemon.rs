@@ -211,35 +211,46 @@ fn status_reports_measured_footprint_and_cpu_for_a_live_job() {
     assert!(job.finish().status.success());
 }
 
+/// `maq: 2026-11-30T10:00:00.250Z <text>`: the wall-clock stamp a file log needs (#18).
+fn stamped(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("maq: ")?;
+    let (stamp, text) = rest.split_once(' ')?;
+    let shape = stamp.len() == 24
+        && stamp.ends_with('Z')
+        && stamp.as_bytes()[10] == b'T'
+        && stamp.as_bytes()[19] == b'.';
+    shape.then_some(text)
+}
+
 #[test]
-fn daemon_logs_cliff_counters_and_changes_on_consecutive_ticks() {
+fn daemon_logs_a_timestamped_cliff_snapshot_at_start() {
     let mut daemon = Daemon::start_with(Command::new(MAQ).arg("daemon").stderr(Stdio::piped()));
     let stderr = daemon.child.stderr.take().expect("daemon stderr pipe");
     let (send, recv) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line.starts_with("maq: cliff counters=") && send.send(line).is_err() {
+            if line.contains(" cliff counters=") && send.send(line).is_err() {
                 break;
             }
         }
     });
-    for delta in ["delta=None", "delta=Some("] {
-        let line = recv
-            .recv_timeout(Duration::from_secs(3))
-            .expect("cliff tick");
-        assert!(line.contains(delta), "{line}");
-        for field in [
-            "segments",
-            "segment_limit",
-            "compressed_pages",
-            "compressed_page_limit",
-            "swap_total_bytes",
-            "swap_used_bytes",
-            "swap_free_bytes",
-            "vm_disk_free_bytes",
-        ] {
-            assert!(line.contains(&format!("{field}: ")), "{line}");
-        }
+    let line = recv
+        .recv_timeout(Duration::from_secs(3))
+        .expect("cliff snapshot");
+    let text = stamped(&line).unwrap_or_else(|| panic!("no timestamp: {line}"));
+    assert!(text.starts_with("cliff counters="), "{line}");
+    assert!(text.contains("delta=none"), "{line}");
+    for field in [
+        "segments",
+        "segment_limit",
+        "compressed_pages",
+        "compressed_page_limit",
+        "swap_total_bytes",
+        "swap_used_bytes",
+        "swap_free_bytes",
+        "vm_disk_free_bytes",
+    ] {
+        assert!(line.contains(&format!("{field}: ")), "{line}");
     }
 }
 
@@ -1312,7 +1323,7 @@ fn invalid_config_fails_before_binding_the_socket() {
         let stderr = String::from_utf8(output.stderr).expect("diagnostic UTF-8");
         assert!(stderr.contains("config.toml"), "{invalid}: {stderr}");
         assert!(
-            stderr.lines().all(|line| line.starts_with("maq: ")),
+            stderr.lines().all(|line| stamped(line).is_some()),
             "{stderr}"
         );
     }
@@ -1353,6 +1364,12 @@ fn service_install_is_idempotent_with_a_live_job_and_uninstall_removes_the_plist
     ] {
         assert!(first.contains(entry), "{entry} absent: {first}");
     }
+    let log = daemon.dir.join("Library/Logs/maq/daemon.log");
+    for key in ["StandardErrorPath", "StandardOutPath"] {
+        let entry = format!("<key>{key}</key>\n    <string>{}</string>", log.display());
+        assert!(first.contains(&entry), "{entry} absent: {first}");
+    }
+    assert!(log.parent().expect("log directory").is_dir());
     service("install");
     assert_eq!(first, fs::read_to_string(&plist).expect("same plist"));
     service("uninstall");
@@ -1361,6 +1378,8 @@ fn service_install_is_idempotent_with_a_live_job_and_uninstall_removes_the_plist
     job.release();
     assert!(job.finish().status.success());
     fs::remove_dir(agents).expect("remove test LaunchAgents");
+    fs::remove_dir(log.parent().expect("log directory")).expect("remove test log directory");
+    fs::remove_dir(daemon.dir.join("Library/Logs")).expect("remove test Logs");
 }
 
 fn status_jobs(daemon: &Daemon) -> Value {
