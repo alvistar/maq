@@ -61,14 +61,18 @@ impl Writer {
         if let (Some(stderr), Some(path)) = (&self.stderr, &self.path)
             && let Err(error) = cap(stderr, path, CAP)
         {
-            diagnostic(format_args!("could not cap {}: {error}", path.display()));
+            diagnostic(format_args!(
+                "{} could not cap {}: {error}",
+                stamp(SystemTime::now()),
+                path.display()
+            ));
         }
     }
 }
 
-/// Writes the error that stopped the daemon and returns its exit code. launchd restarts a
-/// failing daemon again and again, so this line goes through the cap as well.
-pub(crate) fn startup_failure(error: &io::Error) -> i32 {
+/// Writes the error that stopped the daemon. launchd restarts a failing daemon again and
+/// again, so this line goes through the cap as well.
+pub(crate) fn startup_failure(error: &io::Error) {
     let path = crate::cli::home()
         .ok()
         .map(|home| crate::service::log_path(&home));
@@ -79,7 +83,6 @@ pub(crate) fn startup_failure(error: &io::Error) -> i32 {
         .map(|line| format!("{at} {line}"))
         .collect();
     Writer::new(path).write(lines.join("\n"));
-    125
 }
 
 /// When `stderr` is the file at `path` and has grown past `limit`, copy its last `limit` bytes

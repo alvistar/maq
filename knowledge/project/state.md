@@ -23,7 +23,7 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - The measurement tick drives the pressure gate and updates reservations from the current footprint. [code]
 - The brake freezes newest and resumes oldest with damping on connected jobs; its threshold comes from a profile (`balanced` by default). [code]
 - The cliff selects a queue victim near the compressor or swap limit and retries the command at the head. [code]
-- Under the LaunchAgent the daemon logs to `~/Library/Logs/maq/daemon.log`, timestamped, a snapshot a minute when calm and every tick while armed, capped at 20 MB plus `daemon.log.1`; `maq service install` reloads a changed plist. [code]
+- Under the LaunchAgent the daemon logs to `~/Library/Logs/maq/daemon.log`, timestamped, a snapshot a minute when calm and every tick while armed, capped at 20 MiB plus `daemon.log.1`; `maq service install` reloads a changed plist. [code]
 - A brake or cliff authorization expires after one tick; a paused `maq run` is dropped as a lost client, checked by the Quint model in `models/`. [code]
 - maq 0.1.0 is released: the tag workflow publishes the Apple Silicon archive on GitHub and the formula in `alvistar/homebrew-tap`; user docs are in `README.md` and `docs/`. [release]
 

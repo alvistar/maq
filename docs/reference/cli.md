@@ -127,9 +127,9 @@ for example `maq: 2026-11-30T10:00:00.250Z gate closed`. The log holds:
   `gate_close_ratio`, a compressor counter over 50 % of its limit, a frozen job, or cliff near),
   preceded by the 30 seconds before the strain began;
 - a line for each gate change, freeze, resume and cliff kill, with the job, the serial and the
-  outcome (`applied`, `refused by the kernel`, or `outcome unknown` when the client did not answer);
+  outcome (`applied`, `refused by the kernel`, or `outcome unknown` with its reason when the client did not answer);
 - `cliff near: no eligible queue job to kill …`, read failures, and a startup error such as an
   invalid `config.toml`.
 
-Past 20 MB the daemon moves the log to `daemon.log.1`, replacing the previous one, and starts
+Past 20 MiB the daemon moves the log to `daemon.log.1`, replacing the previous one, and starts
 `daemon.log` again. A line `skipped N tick report(s)` means the writer fell behind and lost them.

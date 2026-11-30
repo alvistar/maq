@@ -135,7 +135,7 @@ fn gone(
         pause(RELOAD_PAUSE);
     }
     Err(io::Error::other(
-        "maq is not loaded: launchd still holds the old service after bootout; run maq service install again",
+        "the old maq service is still loaded after bootout, so the new plist is not in use; run maq service install again",
     ))
 }
 
@@ -271,7 +271,8 @@ mod tests {
     fn install_gives_up_when_the_old_service_never_leaves() {
         let (result, calls) = reinstall(usize::MAX, 0);
         let message = result.expect_err("bootout never completes").to_string();
-        assert!(message.contains("maq is not loaded"), "{message}");
+        assert!(!message.contains("is not loaded"), "{message}");
+        assert!(message.contains("still loaded"), "{message}");
         assert!(!calls.contains(&String::from("bootstrap")));
     }
 

@@ -31,8 +31,8 @@ enum Event {
 
 struct SocketFile(PathBuf);
 
-/// Ticks kept in memory, written when the log arms.
-const RING: usize = 30;
+/// Ticks kept in memory: the arming tick and the 30 before it, written when the log arms.
+const RING: usize = 31;
 /// A green, idle Mac still gets a full line pair this often, in ticks.
 const SNAPSHOT_EVERY: u64 = 60;
 /// A compressor counter over this share of its limit arms the log, well before the cliff.
@@ -90,6 +90,8 @@ impl TickLog {
     }
 
     fn record(&mut self, mut sample: Sample, armed: bool, failures: String) {
+        self.seq += 1;
+        sample.seq = self.seq;
         let failed = !failures.is_empty();
         let failure_changed = if failed {
             self.failure.as_ref() != Some(&failures)
@@ -106,6 +108,15 @@ impl TickLog {
             self.wanted = Some(sample.seq);
         }
         self.ring.push_back(sample);
+        if armed {
+            // Once armed, the ring is owed to the log: a tick of it lost to the sink is counted.
+            let written = self.written;
+            for sample in &mut self.ring {
+                if written.is_none_or(|written| sample.seq > written) {
+                    sample.wanted = true;
+                }
+            }
+        }
         while self.ring.len() > RING {
             let old = self.ring.pop_front().expect("the ring is over its size");
             if old.wanted && self.unwritten(&old) {
@@ -448,6 +459,7 @@ fn sample_tick(
         Err(error) => {
             let line = format!("could not read memory pressure: {error}");
             failures.push_str(&line);
+            failures.push('\n');
             lines.push(line);
             None
         }
@@ -456,6 +468,7 @@ fn sample_tick(
         let usage = counters.job_usage(pgid).inspect_err(|error| {
             let line = format!("could not measure pgid {pgid}: {error}");
             failures.push_str(&line);
+            failures.push('\n');
             lines.push(line);
         });
         queue.record_usage(id, usage.ok());
@@ -480,9 +493,8 @@ fn sample_tick(
         queue.has_frozen_job(),
         queue.cliff_near(),
     );
-    log.seq += 1;
     let sample = Sample {
-        seq: log.seq,
+        seq: 0,
         at: now,
         lines,
         cliff,
@@ -793,14 +805,14 @@ mod tests {
         };
         let armed = ticks.run(&warning, 40..=49);
         let first = armed[0].as_ref().expect("the arming tick writes");
-        assert!(!first.contains("00:00:10.000Z"), "{first}");
-        for at in 11..=40 {
+        assert!(!first.contains("00:00:09.000Z"), "{first}");
+        for at in 10..=40 {
             let stamp = format!("1970-01-01T00:00:{at:02}.000Z cliff counters=");
             assert!(first.contains(&stamp), "{stamp} absent: {first}");
         }
         assert!(first.contains("level=Warning"), "{first}");
         // The first ring line's delta reaches back to the snapshot at second 0.
-        assert!(first.contains("over 11.0s"), "{first}");
+        assert!(first.contains("over 10.0s"), "{first}");
         for report in &armed[1..] {
             let report = report.as_ref().expect("an armed tick writes");
             assert_eq!(report.matches(" cliff counters=").count(), 1, "{report}");
@@ -894,17 +906,45 @@ mod tests {
         let recovered = ticks.run(&warning, 40..=40)[0]
             .clone()
             .expect("recovered report");
-        // Ticks 1 to 10 left the 30-tick ring unwritten; 11 to 40 are written late.
+        // Ticks 1 to 9 left the ring unwritten; 10 to 40 are written late.
         assert!(
-            recovered.contains("skipped 10 tick report(s) while the log sink was backed up"),
+            recovered.contains("skipped 9 tick report(s) while the log sink was backed up"),
             "{recovered}"
         );
-        assert!(recovered.contains("00:00:11.000Z cliff"), "{recovered}");
-        assert!(recovered.contains("over 11.0s"), "{recovered}");
+        assert!(recovered.contains("00:00:10.000Z cliff"), "{recovered}");
+        assert!(recovered.contains("over 10.0s"), "{recovered}");
         let next = ticks.run(&warning, 41..=41)[0]
             .clone()
             .expect("next report");
         assert!(!next.contains("skipped"), "{next}");
+    }
+
+    #[test]
+    fn ring_ticks_lost_after_arming_on_a_backed_up_sink_are_counted() {
+        let mut ticks = Ticks::new(1);
+        ticks.run(&Mac::green(), 0..=29);
+        ticks
+            .log
+            .sink
+            .try_send(String::from("filler"))
+            .expect("fill the sink");
+        let warning = Mac {
+            level: PressureLevel::Warning,
+            ..Mac::green()
+        };
+        // Arming at 30 cannot write its ring of 0 to 29; by 70 all of it has left the ring.
+        for at in 30..=70 {
+            sample_tick(&mut ticks.queue, &warning, &mut ticks.log, second(at));
+        }
+        assert_eq!(ticks.output.try_recv().expect("filler"), "filler");
+        let recovered = ticks.run(&warning, 71..=71)[0]
+            .clone()
+            .expect("recovered report");
+        // Written: 0. Meant to be written once armed: 1 to 71. Still in the ring: 41 to 71.
+        assert!(
+            recovered.contains("skipped 40 tick report(s) while the log sink was backed up"),
+            "{recovered}"
+        );
     }
 
     #[test]

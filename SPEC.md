@@ -232,10 +232,11 @@ Each tick reads:
 carries a UTC wall-clock time. A pressure and cliff snapshot at start and every 60 ticks; every tick while
 **armed** (pressure level not normal, nc/c under `gate_close_ratio`, a compressor ratio over 50 %, a frozen
 job, or cliff near), preceded by an in-memory ring of the 30 ticks before arming; a line at each gate change
-and at each freeze, resume and cliff kill outcome (applied, refused, or unknown on expiry or disconnect). A
-delta names the span since the last written counters; `skipped N` counts only lines lost to a backed-up
-sink, never lines left out on purpose. A read failure is written when it starts or changes, and its
-recovery writes a full baseline. Past 20 MB the writer copies the tail to `daemon.log.1` and truncates the
+and at each freeze, resume and cliff kill outcome (applied, refused, or unknown with its reason: the
+authorization expired, the client disconnected, the job finished or its owner redeclared). A delta names
+the span since the last written counters; `skipped N` counts only tick lines lost to a backed-up sink,
+never lines left out on purpose, and `lost N notice(s)` counts notices past a 64-line backlog. A read failure is written when it starts or changes, and its
+recovery writes a full baseline. Past 20 MiB the writer copies the tail to `daemon.log.1` and truncates the
 file in place: launchd opened it in append mode, so no reopen is needed.
 
 ([Admission parameters…](https://github.com/alvistar/guardrails/issues/17),

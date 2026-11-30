@@ -46,9 +46,15 @@ fn entry() -> io::Result<i32> {
                 Action::Status { json } => client::status(&path, json).await.map(|()| 0),
                 Action::Service { .. } => unreachable!("service runs before the socket runtime"),
                 // Under the service, stderr is the log file: stamp and cap this line too.
-                Action::Daemon { profile } => Ok(daemon(&path, profile.as_deref())
-                    .await
-                    .map_or_else(|error| log::startup_failure(&error), |()| 0)),
+                Action::Daemon { profile } => {
+                    Ok(daemon(&path, profile.as_deref()).await.map_or_else(
+                        |error| {
+                            log::startup_failure(&error);
+                            125
+                        },
+                        |()| 0,
+                    ))
+                }
             }
         })
 }
