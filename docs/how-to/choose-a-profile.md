@@ -69,7 +69,7 @@ Run your usual load and watch Activity Monitor's pressure graph:
 
 | What you see | Cause and fix |
 |---|---|
-| `maq status` fails with an error such as `maq: No such file or directory (os error 2)` after `maq service install` | The daemon refused its config, and launchd keeps restarting it. Run `maq service uninstall`, then `maq daemon` in a terminal: it prints the error, for example `unknown profile "turbo": expected cautious, balanced or packed` or `duplicate key`. Fix the file, then `maq service install`. |
+| `maq status` fails with an error such as `maq: No such file or directory (os error 2)` after `maq service install` | The daemon refused its config, and launchd keeps restarting it. Read the error at the end of `~/Library/Logs/maq/daemon.log`, for example `unknown profile "turbo": expected cautious, balanced or packed` or `duplicate key`. Fix the file, then `maq service install`. |
 | The Mac swaps while the graph is green | Normal: macOS compresses and swaps cold pages before pressure rises. The brake acts on pressure, not on swap. |
 | Jobs stay waiting with plenty of free RAM | The budget is full of reservations: a reservation is the request or the footprint, whichever is larger. Lower `--mem` on jobs that declare too much, or raise `budget`. |
 

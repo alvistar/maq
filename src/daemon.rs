@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -11,15 +12,17 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 
-use crate::cli::diagnostic;
+use crate::cli;
 use crate::client::Signals;
 use crate::config::Config;
 use crate::ffi;
-use crate::measurement::{CliffCounters, CounterReader};
+use crate::log::{Writer, stamp};
+use crate::measurement::{CliffCounters, CounterReader, Pressure, PressureLevel};
 use crate::protocol::{
     self, ClientMessage, DaemonMessage, Frame, PREVIOUS_VERSION, Reason, VERSION,
 };
 use crate::queue::{GroupControl, JobId, Queue, Replies};
+use crate::service;
 
 enum Event {
     Message(JobId, ClientMessage, Replies),
@@ -28,10 +31,198 @@ enum Event {
 
 struct SocketFile(PathBuf);
 
+/// Ticks kept in memory, written when the log arms.
+const RING: usize = 30;
+/// A green, idle Mac still gets a full line pair this often, in ticks.
+const SNAPSHOT_EVERY: u64 = 60;
+/// A compressor counter over this share of its limit arms the log, well before the cliff.
+const ARM_COMPRESSOR_RATIO: f64 = 0.5;
+/// Notices held while the sink is backed up; past this they are counted as lost.
+const PENDING_NOTICES: usize = 64;
+
+/// One tick's readings, formatted when written so its cliff delta can name its span.
+struct Sample {
+    seq: u64,
+    at: SystemTime,
+    lines: Vec<String>,
+    cliff: Result<CliffCounters, String>,
+    after: Vec<String>,
+    wanted: bool,
+}
+
+/// The daemon's log policy (#18): a snapshot every `SNAPSHOT_EVERY` ticks, every tick while
+/// armed, the `RING` ticks before arming, and notices as they happen.
 struct TickLog {
     sink: SyncSender<String>,
-    previous_cliff: Option<CliffCounters>,
-    skipped: usize,
+    ring: VecDeque<Sample>,
+    seq: u64,
+    /// The last sample the sink took, and the last one meant to be written.
+    written: Option<u64>,
+    wanted: Option<u64>,
+    /// The cliff counters of the last written sample, the base of the next delta.
+    base: Option<(SystemTime, CliffCounters)>,
+    /// Wanted samples that left the ring before the sink took them.
+    lost: usize,
+    /// The read failures of the last tick, so a lasting one is written once.
+    failure: Option<String>,
+    notices: Vec<String>,
+    lost_notices: usize,
+}
+
+impl TickLog {
+    fn new(sink: SyncSender<String>) -> Self {
+        Self {
+            sink,
+            ring: VecDeque::with_capacity(RING + 1),
+            seq: 0,
+            written: None,
+            wanted: None,
+            base: None,
+            lost: 0,
+            failure: None,
+            notices: Vec::new(),
+            lost_notices: 0,
+        }
+    }
+
+    fn unwritten(&self, sample: &Sample) -> bool {
+        self.written.is_none_or(|written| sample.seq > written)
+    }
+
+    fn record(&mut self, mut sample: Sample, armed: bool, failures: String) {
+        let failed = !failures.is_empty();
+        let failure_changed = if failed {
+            self.failure.as_ref() != Some(&failures)
+        } else {
+            self.failure.is_some()
+        };
+        self.failure = failed.then_some(failures);
+        sample.wanted = armed
+            || failure_changed
+            || self
+                .wanted
+                .is_none_or(|wanted| sample.seq - wanted >= SNAPSHOT_EVERY);
+        if sample.wanted {
+            self.wanted = Some(sample.seq);
+        }
+        self.ring.push_back(sample);
+        while self.ring.len() > RING {
+            let old = self.ring.pop_front().expect("the ring is over its size");
+            if old.wanted && self.unwritten(&old) {
+                self.lost += 1;
+            }
+        }
+        let send: Vec<_> = self
+            .ring
+            .iter()
+            .filter(|sample| self.unwritten(sample) && (armed || sample.wanted))
+            .collect();
+        let Some(last) = send.last() else {
+            return;
+        };
+        let mut text = String::new();
+        if self.lost > 0 {
+            let _ = writeln!(
+                text,
+                "{} skipped {} tick report(s) while the log sink was backed up",
+                stamp(last.at),
+                self.lost
+            );
+        }
+        let mut base = self.base;
+        for sample in &send {
+            let at = stamp(sample.at);
+            for line in &sample.lines {
+                let _ = writeln!(text, "{at} {line}");
+            }
+            match &sample.cliff {
+                Ok(current) => {
+                    let _ = write!(text, "{at} cliff counters={current:?} delta=");
+                    match base {
+                        Some((since, previous)) => {
+                            let span = sample.at.duration_since(since).unwrap_or_default();
+                            let _ = writeln!(
+                                text,
+                                "{:?} over {:.1}s",
+                                current.delta(previous),
+                                span.as_secs_f64()
+                            );
+                        }
+                        None => text.push_str("none\n"),
+                    }
+                    base = Some((sample.at, *current));
+                }
+                Err(error) => {
+                    let _ = writeln!(text, "{at} could not read cliff counters: {error}");
+                }
+            }
+            for line in &sample.after {
+                let _ = writeln!(text, "{at} {line}");
+            }
+        }
+        let last = last.seq;
+        if self.sink.try_send(text).is_ok() {
+            self.written = Some(last);
+            self.base = base;
+            self.lost = 0;
+        }
+    }
+
+    /// Writes the queue's notices, stamped when first seen, or holds them for the next call.
+    fn notices(&mut self, queue: &mut Queue, now: SystemTime) {
+        for notice in queue.take_notices() {
+            if self.notices.len() < PENDING_NOTICES {
+                self.notices.push(format!("{} {notice}", stamp(now)));
+            } else {
+                self.lost_notices += 1;
+            }
+        }
+        if self.notices.is_empty() {
+            return;
+        }
+        let mut text = String::new();
+        if self.lost_notices > 0 {
+            let _ = writeln!(
+                text,
+                "{} lost {} notice(s) while the log sink was backed up",
+                stamp(now),
+                self.lost_notices
+            );
+        }
+        for line in &self.notices {
+            let _ = writeln!(text, "{line}");
+        }
+        if self.sink.try_send(text).is_ok() {
+            self.notices.clear();
+            self.lost_notices = 0;
+        }
+    }
+}
+
+/// The log writes every tick while any sign of danger lasts.
+fn armed(
+    config: &Config,
+    pressure: Option<Pressure>,
+    cliff: Option<CliffCounters>,
+    frozen: bool,
+    cliff_near: bool,
+) -> bool {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the kernel supplies u32 compressor counts"
+    )]
+    let high =
+        |used: u64, limit: u64| limit != 0 && used as f64 / limit as f64 > ARM_COMPRESSOR_RATIO;
+    frozen
+        || cliff_near
+        || pressure.is_some_and(|pressure| {
+            !matches!(pressure.level, PressureLevel::Normal)
+                || pressure.ratio() < config.gate_close_ratio
+        })
+        || cliff.is_some_and(|cliff| {
+            high(cliff.segments, cliff.segment_limit)
+                || high(cliff.compressed_pages, cliff.compressed_page_limit)
+        })
 }
 
 impl Drop for SocketFile {
@@ -109,16 +300,13 @@ async fn serve(
     let counters = ffi::MacCounters;
     // A slow or undrained diagnostics sink must not stop the queue owner.
     let (sink, output) = sync_channel::<String>(8);
-    let mut log = TickLog {
-        sink,
-        previous_cliff: None,
-        skipped: 0,
-    };
+    let mut log = TickLog::new(sink);
+    let writer = Writer::new(cli::home().ok().map(|home| service::log_path(&home)));
     std::thread::Builder::new()
         .name("maq diagnostics".into())
         .spawn(move || {
             for message in output {
-                diagnostic(message);
+                writer.write(message);
             }
         })?;
     let mut accept_after = time::Instant::now();
@@ -156,6 +344,7 @@ async fn serve(
                 let checked_at = now();
                 queue.advance_control(checked_at);
                 queue.admit(checked_at);
+                log.notices(&mut queue, checked_at);
             }
             _ = tick.tick() => {
                 drain_events(&mut queue, &mut incoming, now());
@@ -164,6 +353,7 @@ async fn serve(
                 let checked_at = now();
                 queue.advance_control(checked_at);
                 queue.admit(checked_at);
+                log.notices(&mut queue, checked_at);
             }
         }
     }
@@ -242,61 +432,64 @@ fn sample_tick(
     log: &mut TickLog,
     now: SystemTime,
 ) {
-    let mut messages = String::new();
-    if log.skipped > 0 {
-        let _ = writeln!(
-            messages,
-            "skipped {} tick report(s) while the log sink was backed up",
-            log.skipped
-        );
-    }
+    let mut lines = Vec::new();
+    let mut failures = String::new();
     let pressure = match counters.pressure() {
         Ok(pressure) => {
-            let ratio = pressure.ratio();
-            let _ = writeln!(
-                messages,
-                "pressure nc/c={ratio:.6} nc_pages={} compressor_pages={} level={:?}",
-                pressure.noncompressed_pages, pressure.compressor_pages, pressure.level
-            );
+            lines.push(format!(
+                "pressure nc/c={:.6} nc_pages={} compressor_pages={} level={:?}",
+                pressure.ratio(),
+                pressure.noncompressed_pages,
+                pressure.compressor_pages,
+                pressure.level
+            ));
             Some(pressure)
         }
         Err(error) => {
-            let _ = writeln!(messages, "could not read memory pressure: {error}");
+            let line = format!("could not read memory pressure: {error}");
+            failures.push_str(&line);
+            lines.push(line);
             None
         }
     };
     for (id, pgid) in queue.jobs_to_measure() {
         let usage = counters.job_usage(pgid).inspect_err(|error| {
-            let _ = writeln!(messages, "could not measure pgid {pgid}: {error}");
+            let line = format!("could not measure pgid {pgid}: {error}");
+            failures.push_str(&line);
+            lines.push(line);
         });
         queue.record_usage(id, usage.ok());
     }
     queue.observe_pressure(now, pressure);
     queue.report_frozen(now);
-    let cliff = match counters.cliff() {
-        Ok(current) => {
-            let delta = log.previous_cliff.map(|previous| current.delta(previous));
-            let _ = writeln!(messages, "cliff counters={current:?} delta={delta:?}");
-            Some(current)
-        }
-        Err(error) => {
-            let _ = writeln!(messages, "could not read cliff counters: {error}");
-            None
-        }
-    };
-    queue.observe_cliff(now, cliff);
+    let cliff = counters.cliff().map_err(|error| error.to_string());
+    if let Err(error) = &cliff {
+        failures.push_str(error);
+    }
+    queue.observe_cliff(now, cliff.as_ref().ok().copied());
+    let mut after = Vec::new();
     if queue.cliff_has_no_victim() {
-        let _ = writeln!(
-            messages,
-            "cliff near: no eligible queue job to kill. Pressure may come from outside the queue or from ownerless groups"
-        );
+        after.push(String::from(
+            "cliff near: no eligible queue job to kill. Pressure may come from outside the queue or from ownerless groups",
+        ));
     }
-    if log.sink.try_send(messages).is_ok() {
-        log.previous_cliff = cliff;
-        log.skipped = 0;
-    } else {
-        log.skipped = log.skipped.saturating_add(1);
-    }
+    let armed = armed(
+        queue.config(),
+        pressure,
+        cliff.as_ref().ok().copied(),
+        queue.has_frozen_job(),
+        queue.cliff_near(),
+    );
+    log.seq += 1;
+    let sample = Sample {
+        seq: log.seq,
+        at: now,
+        lines,
+        cliff,
+        after,
+        wanted: false,
+    };
+    log.record(sample, armed, failures);
 }
 
 async fn session(
@@ -359,7 +552,7 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::measurement::{JobUsage, Pressure};
+    use crate::measurement::{JobUsage, Pressure, PressureLevel};
 
     #[test]
     fn daemon_requires_a_nonroot_uid() {
@@ -409,15 +602,11 @@ mod tests {
         };
         let mut queue = Queue::new(Config::default(), 100);
         let (sink, output) = sync_channel(1);
-        let mut log = TickLog {
-            sink,
-            previous_cliff: None,
-            skipped: 0,
-        };
+        let mut log = TickLog::new(sink);
         let mut check = |second, counters, near| {
             let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second);
             sample_tick(&mut queue, &Counters(counters), &mut log, now);
-            let messages = output.try_recv().expect("tick report");
+            let messages = output.try_recv().unwrap_or_default();
             if near {
                 assert!(
                     messages.contains("outside the queue or from ownerless groups"),
@@ -487,10 +676,241 @@ mod tests {
         check(59, Some(low), false);
     }
 
+    /// A Mac whose counters the test sets between ticks.
+    struct Mac {
+        level: PressureLevel,
+        noncompressed_pages: u64,
+        segments: u64,
+    }
+
+    impl Mac {
+        fn green() -> Self {
+            Self {
+                level: PressureLevel::Normal,
+                noncompressed_pages: 300,
+                segments: 10,
+            }
+        }
+    }
+
+    impl CounterReader for Mac {
+        fn pressure(&self) -> io::Result<Pressure> {
+            Ok(Pressure {
+                noncompressed_pages: self.noncompressed_pages,
+                compressor_pages: 100,
+                level: self.level,
+            })
+        }
+        fn job_usage(&self, _pgid: i32) -> io::Result<JobUsage> {
+            unreachable!("no jobs to measure")
+        }
+        fn cliff(&self) -> io::Result<CliffCounters> {
+            Ok(CliffCounters {
+                segments: self.segments,
+                segment_limit: 100,
+                compressed_pages: 1,
+                compressed_page_limit: 100,
+                swap_total_bytes: 1 << 40,
+                swap_used_bytes: 0,
+                swap_free_bytes: 1 << 40,
+                vm_disk_free_bytes: 1 << 40,
+            })
+        }
+    }
+
+    fn second(second: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(second)
+    }
+
+    struct Ticks {
+        queue: Queue,
+        log: TickLog,
+        output: std::sync::mpsc::Receiver<String>,
+    }
+
+    impl Ticks {
+        fn new(capacity: usize) -> Self {
+            let (sink, output) = sync_channel(capacity);
+            Self {
+                queue: Queue::new(Config::default(), 100),
+                log: TickLog::new(sink),
+                output,
+            }
+        }
+
+        /// Runs the ticks and returns each one's report, `None` when it wrote nothing.
+        fn run(
+            &mut self,
+            mac: &impl CounterReader,
+            seconds: std::ops::RangeInclusive<u64>,
+        ) -> Vec<Option<String>> {
+            seconds
+                .map(|at| {
+                    sample_tick(&mut self.queue, mac, &mut self.log, second(at));
+                    self.output.try_recv().ok()
+                })
+                .collect()
+        }
+    }
+
     #[test]
-    fn cliff_delta_spans_dropped_reports_when_the_log_recovers() {
-        struct Counters(u64);
-        impl CounterReader for Counters {
+    fn an_idle_green_mac_logs_one_snapshot_a_minute() {
+        let mut ticks = Ticks::new(8);
+        let reports = ticks.run(&Mac::green(), 0..=120);
+        let written: Vec<_> = reports
+            .iter()
+            .enumerate()
+            .filter_map(|(at, report)| report.as_ref().map(|report| (at, report)))
+            .collect();
+        assert_eq!(
+            written.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+            [0, 60, 120]
+        );
+        let (_, minute) = written[1];
+        assert!(
+            minute.contains("1970-01-01T00:01:00.000Z pressure nc/c=3.000000"),
+            "{minute}"
+        );
+        assert!(
+            minute.contains("1970-01-01T00:01:00.000Z cliff counters="),
+            "{minute}"
+        );
+        assert!(minute.contains("over 60.0s"), "{minute}");
+        assert!(!minute.contains("skipped"), "{minute}");
+    }
+
+    #[test]
+    fn arming_writes_the_last_30_ticks_then_every_tick_until_the_mac_is_calm() {
+        let mut ticks = Ticks::new(64);
+        assert!(
+            ticks.run(&Mac::green(), 0..=39)[1..]
+                .iter()
+                .all(Option::is_none)
+        );
+        let warning = Mac {
+            level: PressureLevel::Warning,
+            ..Mac::green()
+        };
+        let armed = ticks.run(&warning, 40..=49);
+        let first = armed[0].as_ref().expect("the arming tick writes");
+        assert!(!first.contains("00:00:10.000Z"), "{first}");
+        for at in 11..=40 {
+            let stamp = format!("1970-01-01T00:00:{at:02}.000Z cliff counters=");
+            assert!(first.contains(&stamp), "{stamp} absent: {first}");
+        }
+        assert!(first.contains("level=Warning"), "{first}");
+        // The first ring line's delta reaches back to the snapshot at second 0.
+        assert!(first.contains("over 11.0s"), "{first}");
+        for report in &armed[1..] {
+            let report = report.as_ref().expect("an armed tick writes");
+            assert_eq!(report.matches(" cliff counters=").count(), 1, "{report}");
+            assert!(report.contains("over 1.0s"), "{report}");
+        }
+        let calm = ticks.run(&Mac::green(), 50..=109);
+        assert!(calm[..59].iter().all(Option::is_none));
+        assert!(
+            calm[59].is_some(),
+            "a snapshot 60 ticks after the last line"
+        );
+    }
+
+    #[test]
+    fn each_sign_of_danger_arms_the_log() {
+        let config = Config::default();
+        let pressure = |noncompressed_pages, level| {
+            Some(Pressure {
+                noncompressed_pages,
+                compressor_pages: 100,
+                level,
+            })
+        };
+        let cliff = |segments, compressed_pages| {
+            Some(CliffCounters {
+                segments,
+                segment_limit: 100,
+                compressed_pages,
+                compressed_page_limit: 100,
+                swap_total_bytes: 0,
+                swap_used_bytes: 0,
+                swap_free_bytes: 0,
+                vm_disk_free_bytes: 0,
+            })
+        };
+        let green = pressure(300, PressureLevel::Normal);
+        let low = cliff(50, 50);
+        assert!(!armed(&config, green, low, false, false));
+        assert!(!armed(&config, None, None, false, false));
+        assert!(armed(
+            &config,
+            pressure(300, PressureLevel::Warning),
+            low,
+            false,
+            false
+        ));
+        assert!(armed(
+            &config,
+            pressure(300, PressureLevel::Unknown),
+            low,
+            false,
+            false
+        ));
+        assert!(armed(
+            &config,
+            pressure(99, PressureLevel::Normal),
+            low,
+            false,
+            false
+        ));
+        assert!(!armed(
+            &config,
+            pressure(100, PressureLevel::Normal),
+            low,
+            false,
+            false
+        ));
+        assert!(armed(&config, green, cliff(51, 1), false, false));
+        assert!(armed(&config, green, cliff(1, 51), false, false));
+        assert!(armed(&config, green, low, true, false));
+        assert!(armed(&config, green, low, false, true));
+    }
+
+    #[test]
+    fn a_backed_up_sink_counts_only_the_lines_it_lost_and_the_delta_spans_the_gap() {
+        let mut ticks = Ticks::new(1);
+        let warning = Mac {
+            level: PressureLevel::Warning,
+            ..Mac::green()
+        };
+        for at in 0..=39 {
+            sample_tick(&mut ticks.queue, &warning, &mut ticks.log, second(at));
+        }
+        assert!(
+            ticks
+                .output
+                .try_recv()
+                .expect("first report")
+                .contains("delta=none")
+        );
+        let recovered = ticks.run(&warning, 40..=40)[0]
+            .clone()
+            .expect("recovered report");
+        // Ticks 1 to 10 left the 30-tick ring unwritten; 11 to 40 are written late.
+        assert!(
+            recovered.contains("skipped 10 tick report(s) while the log sink was backed up"),
+            "{recovered}"
+        );
+        assert!(recovered.contains("00:00:11.000Z cliff"), "{recovered}");
+        assert!(recovered.contains("over 11.0s"), "{recovered}");
+        let next = ticks.run(&warning, 41..=41)[0]
+            .clone()
+            .expect("next report");
+        assert!(!next.contains("skipped"), "{next}");
+    }
+
+    #[test]
+    fn a_lasting_read_failure_is_written_once_and_its_recovery_writes_a_baseline() {
+        struct Broken;
+        impl CounterReader for Broken {
             fn pressure(&self) -> io::Result<Pressure> {
                 Err(io::Error::other("no pressure sample"))
             }
@@ -498,41 +918,43 @@ mod tests {
                 unreachable!("no jobs to measure")
             }
             fn cliff(&self) -> io::Result<CliffCounters> {
-                Ok(CliffCounters {
-                    segments: self.0,
-                    segment_limit: 1000,
-                    compressed_pages: 1,
-                    compressed_page_limit: 2,
-                    swap_total_bytes: 100,
-                    swap_used_bytes: 10,
-                    swap_free_bytes: 90,
-                    vm_disk_free_bytes: 90,
-                })
+                Mac::green().cliff()
             }
         }
+        let mut ticks = Ticks::new(8);
+        ticks.run(&Mac::green(), 0..=0);
+        let failing = ticks.run(&Broken, 1..=5);
+        assert!(
+            failing[0]
+                .as_ref()
+                .expect("first failure")
+                .contains("could not read memory pressure")
+        );
+        assert!(failing[1..].iter().all(Option::is_none));
+        let recovered = ticks.run(&Mac::green(), 6..=6)[0]
+            .clone()
+            .expect("baseline");
+        assert!(recovered.contains("pressure nc/c="), "{recovered}");
+    }
 
-        let now = SystemTime::UNIX_EPOCH;
-        let mut queue = Queue::new(Config::default(), 100);
-        let (sink, output) = sync_channel(1);
-        let mut log = TickLog {
-            sink,
-            previous_cliff: None,
-            skipped: 0,
-        };
-        sample_tick(&mut queue, &Counters(100), &mut log, now);
-        sample_tick(&mut queue, &Counters(101), &mut log, now);
-        assert!(
-            output
-                .try_recv()
-                .expect("first report")
-                .contains("delta=None")
+    #[test]
+    fn notices_are_written_with_their_time_and_wait_out_a_backed_up_sink() {
+        let mut ticks = Ticks::new(1);
+        ticks
+            .log
+            .sink
+            .try_send(String::from("filler"))
+            .expect("fill the sink");
+        ticks
+            .queue
+            .observe_pressure(second(0), Mac::green().pressure().ok());
+        ticks.log.notices(&mut ticks.queue, second(0));
+        assert_eq!(ticks.output.try_recv().expect("filler"), "filler");
+        ticks.queue.observe_pressure(second(1), None);
+        ticks.log.notices(&mut ticks.queue, second(1));
+        assert_eq!(
+            ticks.output.try_recv().expect("notices"),
+            "1970-01-01T00:00:00.000Z gate open\n1970-01-01T00:00:01.000Z gate closed\n"
         );
-        sample_tick(&mut queue, &Counters(105), &mut log, now);
-        let next = output.try_recv().expect("next report");
-        assert!(
-            next.contains("delta=Some(CliffCounters { segments: 5,"),
-            "{next}"
-        );
-        assert!(next.contains("skipped 1 tick report"), "{next}");
     }
 }

@@ -3,6 +3,7 @@ mod client;
 mod config;
 mod daemon;
 mod ffi;
+mod log;
 mod measurement;
 mod protocol;
 mod queue;
@@ -44,13 +45,17 @@ fn entry() -> io::Result<i32> {
                 Action::Run { mem, argv } => client::run(&path, mem, &argv).await,
                 Action::Status { json } => client::status(&path, json).await.map(|()| 0),
                 Action::Service { .. } => unreachable!("service runs before the socket runtime"),
-                Action::Daemon { profile } => {
-                    let config_path = cli::application_support()?.join("config.toml");
-                    let config = config::Config::load(&config_path, profile.as_deref()).map_err(
-                        |error| io::Error::other(format!("{}: {error}", config_path.display())),
-                    )?;
-                    daemon::run(&path, config).await.map(|()| 0)
-                }
+                // Under the service, stderr is the log file: stamp and cap this line too.
+                Action::Daemon { profile } => Ok(daemon(&path, profile.as_deref())
+                    .await
+                    .map_or_else(|error| log::startup_failure(&error), |()| 0)),
             }
         })
+}
+
+async fn daemon(path: &std::path::Path, profile: Option<&str>) -> io::Result<()> {
+    let config_path = cli::application_support()?.join("config.toml");
+    let config = config::Config::load(&config_path, profile)
+        .map_err(|error| io::Error::other(format!("{}: {error}", config_path.display())))?;
+    daemon::run(path, config).await
 }

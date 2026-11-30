@@ -121,6 +121,15 @@ struct Controls {
     closing: Vec<JobId>,
 }
 
+/// Why an authorized action lost its acknowledgement.
+#[derive(Clone, Copy)]
+enum Abandon {
+    Done,
+    Disconnected,
+    Expired,
+    Replaced,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GroupControl {
     None,
@@ -271,6 +280,56 @@ impl Job {
     }
 }
 
+/// What the daemon logs as it happens: gate changes and the outcome of each authorized action.
+pub(crate) enum Notice {
+    Gate {
+        open: bool,
+    },
+    Control {
+        id: JobId,
+        serial: u64,
+        action: GroupAction,
+        attempt: u32,
+        outcome: Outcome,
+    },
+}
+
+pub(crate) enum Outcome {
+    Applied,
+    Refused,
+    /// The action may or may not have reached the kernel.
+    Unknown(&'static str),
+}
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gate { open: true } => f.write_str("gate open"),
+            Self::Gate { open: false } => f.write_str("gate closed"),
+            Self::Control {
+                id,
+                serial,
+                action,
+                attempt,
+                outcome,
+            } => {
+                match action {
+                    GroupAction::Freeze => write!(f, "freeze job {id} serial {serial}")?,
+                    GroupAction::Resume => write!(f, "resume job {id} serial {serial}")?,
+                    GroupAction::CliffKill => {
+                        write!(f, "cliff kill job {id} serial {serial} attempt {attempt}")?;
+                    }
+                }
+                match outcome {
+                    Outcome::Applied => f.write_str(": applied"),
+                    Outcome::Refused => f.write_str(": refused by the kernel"),
+                    Outcome::Unknown(why) => write!(f, ": outcome unknown ({why})"),
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Queue {
     config: Config,
     budget: u64,
@@ -285,6 +344,7 @@ pub(crate) struct Queue {
     brake: Brake,
     cliff: Cliff,
     controls: Controls,
+    notices: Vec<Notice>,
 }
 
 impl Queue {
@@ -302,6 +362,7 @@ impl Queue {
             brake: Brake::default(),
             cliff: Cliff::default(),
             controls: Controls::default(),
+            notices: Vec::new(),
         }
     }
 
@@ -480,7 +541,7 @@ impl Queue {
             .then_some(other)
         });
         let previous = previous.and_then(|other| {
-            self.abandon_control(other, now, true);
+            self.abandon_control(other, now, Abandon::Replaced);
             self.jobs.remove(&other)
         });
         if let Some(job) = self.jobs.get_mut(&id) {
@@ -522,7 +583,7 @@ impl Queue {
     ) -> u64 {
         match self.jobs.get(&id).map(|job| job.phase) {
             Some(Phase::Running(pgid)) => {
-                self.abandon_control(id, now, false);
+                self.abandon_control(id, now, Abandon::Done);
                 if group_exists(pgid)
                     && let Some(job) = self.jobs.get_mut(&id)
                 {
@@ -544,7 +605,11 @@ impl Queue {
     }
 
     pub(crate) fn disconnected(&mut self, id: JobId, now: SystemTime) {
-        self.abandon_control(id, now, true);
+        self.drop_client(id, now, Abandon::Disconnected);
+    }
+
+    fn drop_client(&mut self, id: JobId, now: SystemTime, why: Abandon) {
+        self.abandon_control(id, now, why);
         if let Some(job) = self.jobs.get_mut(&id) {
             match job.phase {
                 Phase::Running(pgid) => {
@@ -809,7 +874,7 @@ impl Queue {
             // A full channel is retried on every later pass until the session takes it.
             self.controls.closing.push(pending.id);
         }
-        self.disconnected(pending.id, now);
+        self.drop_client(pending.id, now, Abandon::Expired);
     }
 
     pub(crate) fn group_controlled(
@@ -833,6 +898,14 @@ impl Queue {
         if control.action == GroupAction::CliffKill {
             self.cliff.last_kill = Some(now);
         }
+        self.notice_control(
+            control,
+            if applied {
+                Outcome::Applied
+            } else {
+                Outcome::Refused
+            },
+        );
         if applied {
             self.record_control(control, reservation, now);
         } else {
@@ -841,13 +914,23 @@ impl Queue {
         }
     }
 
-    fn abandon_control(&mut self, id: JobId, now: SystemTime, disconnected: bool) {
+    fn abandon_control(&mut self, id: JobId, now: SystemTime, why: Abandon) {
         let Some(control) = self.controls.pending.take_if(|pending| pending.id == id) else {
             return;
         };
         let ControlStage::Authorized { reservation, .. } = control.stage else {
             return;
         };
+        let disconnected = !matches!(why, Abandon::Done);
+        self.notice_control(
+            control,
+            Outcome::Unknown(match why {
+                Abandon::Done => "job finished",
+                Abandon::Disconnected => "client disconnected",
+                Abandon::Expired => "authorization expired",
+                Abandon::Replaced => "owner redeclared",
+            }),
+        );
         // An unacknowledged action may already have reached the kernel. Use
         // this later observation for its interval and preserve a possible stop.
         match control.action {
@@ -927,6 +1010,25 @@ impl Queue {
             .retain(|_, job| !matches!(job.phase, Phase::Orphan(pgid) | Phase::Lingering(pgid) if !exists(pgid)));
     }
 
+    /// The notices since the last call, oldest first.
+    pub(crate) fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    fn notice_control(&mut self, control: PendingControl, outcome: Outcome) {
+        let attempt = self
+            .jobs
+            .get(&control.id)
+            .map_or(0, |job| job.request.attempt);
+        self.notices.push(Notice::Control {
+            id: control.id,
+            serial: control.serial,
+            action: control.action,
+            attempt,
+            outcome,
+        });
+    }
+
     pub(crate) fn config(&self) -> &Config {
         &self.config
     }
@@ -934,6 +1036,7 @@ impl Queue {
     pub(crate) fn observe_pressure(&mut self, now: SystemTime, sample: Option<Pressure>) {
         use PressureGate::{Closed, Open, Unmeasured};
         let closed = Closed { calm: None };
+        let was_open = matches!(self.pressure_gate, Open);
         let gap = self
             .gate_readings
             .back()
@@ -990,11 +1093,23 @@ impl Queue {
             }
             _ => closed,
         };
+        let open = matches!(self.pressure_gate, Open);
+        if open != was_open {
+            self.notices.push(Notice::Gate { open });
+        }
         self.brake.observe(now, sample, &self.config);
     }
 
     pub(crate) fn observe_cliff(&mut self, now: SystemTime, sample: Option<CliffCounters>) {
         self.cliff.observe(now, sample, &self.config);
+    }
+
+    pub(crate) fn cliff_near(&self) -> bool {
+        self.cliff.near_at.is_some()
+    }
+
+    pub(crate) fn has_frozen_job(&self) -> bool {
+        self.jobs.values().any(|job| job.frozen.is_some())
     }
 
     pub(crate) fn cliff_has_no_victim(&self) -> bool {
@@ -1823,6 +1938,78 @@ mod tests {
         });
         assert!(frozen_next, "the middle job is frozen next");
         assert!(newest.try_recv().is_err());
+    }
+
+    fn notices(queue: &mut Queue) -> Vec<String> {
+        queue
+            .take_notices()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn gate_changes_and_control_outcomes_are_noticed_for_the_log() {
+        let mut queue = Queue::new(Config::cautious(), 100);
+        let now = sample(&mut queue, 0, 130);
+        assert_eq!(notices(&mut queue), ["gate open"]);
+        let [_, mut middle, mut newest] = started_clients(&mut queue, now, GroupControl::Brake);
+        let (serial, second, at) = authorize_newest_freeze(&mut queue, &mut newest);
+        assert_eq!(notices(&mut queue), ["gate closed"]);
+        queue.group_controlled(3, serial, true, at);
+        assert_eq!(
+            notices(&mut queue),
+            [format!("freeze job 3 serial {serial}: applied")]
+        );
+        let next = (second + 1..second + 30).find_map(|seconds| {
+            let at = sample(&mut queue, seconds, 60);
+            match middle.try_recv() {
+                Ok(DaemonMessage::PrepareGroup { serial }) => Some((serial, at)),
+                _ => None,
+            }
+        });
+        let (serial, at) = next.expect("the middle job is frozen next");
+        queue.group_ready(2, serial);
+        queue.advance_control(at);
+        queue.group_controlled(2, serial, false, at);
+        assert_eq!(
+            notices(&mut queue),
+            [format!(
+                "freeze job 2 serial {serial}: refused by the kernel"
+            )]
+        );
+    }
+
+    #[test]
+    fn an_expired_or_abandoned_control_is_noticed_with_an_unknown_outcome() {
+        let mut queue = Queue::new(Config::cautious(), 100);
+        let now = sample(&mut queue, 0, 130);
+        let [_, _, mut newest] = started_clients(&mut queue, now, GroupControl::Brake);
+        let (serial, _, authorized) = authorize_newest_freeze(&mut queue, &mut newest);
+        queue.take_notices();
+        queue.advance_control(authorized + Config::cautious().tick);
+        assert_eq!(
+            notices(&mut queue),
+            [format!(
+                "freeze job 3 serial {serial}: outcome unknown (authorization expired)"
+            )]
+        );
+
+        let start = UNIX_EPOCH + Duration::from_secs(1);
+        let mut queue = Queue::new(Config::cautious(), 100);
+        queue.observe_pressure(start, Some(pressure(130, PressureLevel::Normal)));
+        let [_, _, mut newest] = started_clients(&mut queue, start, GroupControl::Cliff);
+        let _cliff = authorize_newest_kill(&mut queue, &mut newest, start);
+        queue.take_notices();
+        queue.disconnected(3, start);
+        let [notice] = &notices(&mut queue)[..] else {
+            panic!("one notice")
+        };
+        assert!(
+            notice.starts_with("cliff kill job 3 serial ")
+                && notice.ends_with(" attempt 1: outcome unknown (client disconnected)"),
+            "{notice}"
+        );
     }
 
     #[test]

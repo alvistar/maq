@@ -101,7 +101,9 @@ ID	STATE	REQUEST	RESERVATION	FOOTPRINT	WAIT (MS)	ATTEMPT	CWD	COMMAND
 ## `maq service install | uninstall`
 
 `install` writes `~/Library/LaunchAgents/maq.plist` (label `maq`, `RunAtLoad`, `KeepAlive`, program
-`/opt/homebrew/bin/maq daemon`) and loads it, or restarts the daemon when it is already loaded.
+`/opt/homebrew/bin/maq daemon`, log file `~/Library/Logs/maq/daemon.log`) and loads it. When the
+agent is already loaded, it unloads it and loads the new plist, so a changed plist takes effect. If
+launchd refuses to load it again, `install` exits non-zero with `maq is not loaded: …`: run it again.
 Run it again after `brew upgrade maq` and after each change to `config.toml`. It is safe with jobs
 running. `uninstall` unloads the agent and removes the plist. Both refuse to run as root.
 
@@ -115,6 +117,19 @@ The daemon itself. The service runs it; run it by hand only to test or to read i
 unknown key, an invalid value or an unknown profile. `--profile` wins over the config's `profile`
 key ([configuration reference](config.md)).
 
-The daemon writes its log on stderr, one `maq: pressure nc/c=… level=…` line and one
-`maq: cliff counters=…` line per tick. The LaunchAgent sets no log file, so under the service this
-log is discarded. To read it, run `maq service uninstall`, then `maq daemon` in a terminal.
+The daemon writes its log on stderr. Under the service, stderr is `~/Library/Logs/maq/daemon.log`;
+read it with `tail -F ~/Library/Logs/maq/daemon.log`. Each line starts with `maq:` and a UTC time,
+for example `maq: 2026-11-30T10:00:00.250Z gate closed`. The log holds:
+
+- a `pressure nc/c=… level=…` line and a `cliff counters=… delta=… over …s` line at start and
+  every 60 seconds on a calm Mac. The delta names the span it covers;
+- the same pair every second while the Mac is under strain (pressure level not normal, nc/c under
+  `gate_close_ratio`, a compressor counter over 50 % of its limit, a frozen job, or cliff near),
+  preceded by the 30 seconds before the strain began;
+- a line for each gate change, freeze, resume and cliff kill, with the job, the serial and the
+  outcome (`applied`, `refused by the kernel`, or `outcome unknown` when the client did not answer);
+- `cliff near: no eligible queue job to kill …`, read failures, and a startup error such as an
+  invalid `config.toml`.
+
+Past 20 MB the daemon moves the log to `daemon.log.1`, replacing the previous one, and starts
+`daemon.log` again. A line `skipped N tick report(s)` means the writer fell behind and lost them.

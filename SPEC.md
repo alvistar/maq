@@ -67,8 +67,11 @@ failed, the job keeps its last reservation and the current footprint and CPU tim
 ### `maq service install | uninstall`
 
 `install` writes `~/Library/LaunchAgents/maq.plist` (label `maq`, `RunAtLoad`, `KeepAlive`, program
-`/opt/homebrew/bin/maq daemon`), loads it, and restarts the daemon if it runs. Idempotent; safe with jobs
-running (§7). `uninstall` unloads and removes the plist. An empty lock file in the user's maq
+`/opt/homebrew/bin/maq daemon`, `StandardErrorPath` and `StandardOutPath` at the absolute
+`~/Library/Logs/maq/daemon.log`, a directory `install` creates) and loads it. A loaded agent is reloaded:
+`bootout`, wait until `launchctl print` no longer finds it, then `bootstrap` with retries, because
+`kickstart -k` restarts the definition launchd already holds. If `bootstrap` still fails, nothing is
+loaded and `install` exits non-zero saying so. Idempotent; safe with jobs running (§7). `uninstall` unloads and removes the plist. An empty lock file in the user's maq
 support directory serializes the service commands. Upgrade: `brew upgrade maq && maq service install`.
 ([Daemon…](https://github.com/alvistar/guardrails/issues/16))
 
@@ -224,6 +227,16 @@ Each tick reads:
   `vm.compressor_segment_pages_compressed` / `_limit`, `vm.swapusage`, free disk on `/System/Volumes/VM`.
   The daemon logs their deltas so the margin in seconds can be tuned later. If the log sink stalls,
   admission keeps running and the next report identifies the gap covered by its delta.
+
+**Log** (stderr, the service's `daemon.log`; [#18](https://github.com/alvistar/maq/issues/18)). Each line
+carries a UTC wall-clock time. A pressure and cliff snapshot at start and every 60 ticks; every tick while
+**armed** (pressure level not normal, nc/c under `gate_close_ratio`, a compressor ratio over 50 %, a frozen
+job, or cliff near), preceded by an in-memory ring of the 30 ticks before arming; a line at each gate change
+and at each freeze, resume and cliff kill outcome (applied, refused, or unknown on expiry or disconnect). A
+delta names the span since the last written counters; `skipped N` counts only lines lost to a backed-up
+sink, never lines left out on purpose. A read failure is written when it starts or changes, and its
+recovery writes a full baseline. Past 20 MB the writer copies the tail to `daemon.log.1` and truncates the
+file in place: launchd opened it in append mode, so no reopen is needed.
 
 ([Admission parameters…](https://github.com/alvistar/guardrails/issues/17),
 [cliff signal](https://github.com/alvistar/guardrails/issues/18))
