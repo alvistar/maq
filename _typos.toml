@@ -1,0 +1,3 @@
+[default.extend-words]
+# A crate name (flate2), not a typo.
+flate = "flate"

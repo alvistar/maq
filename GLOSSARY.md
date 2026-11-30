@@ -58,3 +58,9 @@ _Avoid_: command, lease
 **Held kill**:
 An expired cliff kill that its paused `maq run` may still deliver; the cliff kills no other job until that owner redeclares or the group is gone.
 _Avoid_: pending kill, lock
+
+## Daemon log
+
+**Armed**:
+The state in which the daemon logs every tick, because memory pressure is up, the memory compressor is past its configured share, a job is frozen, or the cliff is near; outside it the daemon logs only a periodic snapshot.
+_Avoid_: verbose mode, debug mode
