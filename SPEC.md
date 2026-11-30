@@ -34,6 +34,9 @@ when that growth causes memory pressure. ([macOS go or no-go for dynamic slots](
 
 ## 3. Commands
 
+**Command line.** clap parses it. `--help` and `--version` print to stdout and exit 0; a usage error
+prints to stderr, each line prefixed `maq:`, and exits 125.
+
 ### `maq run [--mem <n>G|<n>M] -- <command> [args…]`
 
 1. Connects to the daemon, sends `hello` and `request`, waits for a **Grant**.
@@ -80,15 +83,12 @@ support directory serializes the service commands. Upgrade: `brew upgrade maq &&
 The daemon itself, run by launchd as the user (never root). `--profile` chooses the profile (§12) and wins
 over the config's `profile` key; an unknown name is a usage error.
 
-**Command line.** clap parses it. `--help` and `--version` print to stdout and exit 0; a usage error
-prints to stderr, each line prefixed `maq:`, and exits 125.
-
 ## 4. Exit codes and stderr of `maq run`
 
 | Code | Meaning |
 |---|---|
 | command's own | the command ended normally |
-| 125 | maq could not start the command: daemon down 30 s, invalid `--mem`, protocol version not accepted |
+| 125 | maq could not start the command: daemon down 30 s, invalid `--mem`, protocol version not accepted, or a usage error |
 | 126 / 127 | command not executable / not found |
 | 128+n | the command died of signal n, or `maq run` left the queue on signal n while waiting |
 | 137 | the command was killed at the cliff twice; last line `maq: killed at the cliff 2 times, not retrying` |

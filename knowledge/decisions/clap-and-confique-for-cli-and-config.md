@@ -35,7 +35,7 @@ Chosen option: clap + confique, because they meet both requirements the probe ch
 - The file is deserialized with `toml` directly into the generated layer, not through confique's file source: maq keeps its 64 KiB read limit and toml's line-and-column errors. A confique error prints its detail only in alternate form (`{:#}`).
 - The profile layer sits under the file, so the file has to be read once alone to learn the profile before the layers merge.
 - No key reads an environment variable: under the LaunchAgent the daemon does not see the user's shell.
-- clap adds about 390 KB and its crates to the binary.
+- clap adds its crates to the binary: about 390 KB stripped in the research probe of 2026-11-30.
 ### Confirmation
 `#[config(layer_attr(serde(deny_unknown_fields)))]` on `Config` keeps a misspelled key fatal; without it confique ignores the key and the profile's value silently applies. The tests `a_bad_key_or_value_names_its_line_and_column` and `invalid_config_fails_before_binding_the_socket` fail if it goes.
 

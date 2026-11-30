@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use confique::{Config as _, Layer as _};
@@ -75,7 +76,7 @@ impl Profile {
 
 /// The daemon's settings: each key's default is here, the profile fills the keys it names, and
 /// `config.toml` wins over both.
-#[derive(Debug, confique::Config)]
+#[derive(Clone, Debug, confique::Config)]
 #[config(layer_attr(serde(deny_unknown_fields)))]
 pub(crate) struct Config {
     #[config(default = "balanced")]
@@ -128,16 +129,20 @@ pub(crate) struct Config {
     pub(crate) nice: u8,
 }
 
+/// Built once: the client reads `tick` from it on every send and signal.
+static DEFAULT: LazyLock<Config> =
+    LazyLock::new(|| Config::parse("", None).expect("the defaults are a valid config"));
+
 impl Default for Config {
     fn default() -> Self {
-        Self::parse("", None).expect("the defaults are a valid config")
+        DEFAULT.clone()
     }
 }
 
-impl Profile {
-    /// The layer of the keys this profile sets; the config file wins over it.
-    fn layer(self) -> ConfigLayer {
-        let thresholds = self.thresholds();
+impl Config {
+    /// The layer of the keys a profile sets; the config file wins over it.
+    fn profile_layer(profile: Profile) -> ConfigLayer {
+        let thresholds = profile.thresholds();
         ConfigLayer {
             budget: Some(Budget::Percent(thresholds.budget_percent)),
             gate_close_ratio: Some(thresholds.gate_close_ratio),
@@ -185,7 +190,7 @@ impl Config {
                 ..ConfigLayer::empty()
             })
             .layer(file)
-            .layer(profile.layer())
+            .layer(Self::profile_layer(profile))
             .load()
             .map_err(|error| io::Error::other(format!("{error:#}")))?;
         let invalid = if config.tick.is_zero() {

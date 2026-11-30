@@ -116,8 +116,8 @@ own LaunchAgent.
 
 The daemon itself. The service runs it; run it by hand only to test or to read its log. It reads
 `~/Library/Application Support/maq/config.toml` at start and refuses to start, with exit 125, on an
-unknown key, an invalid value or an unknown profile. `--profile` wins over the config's `profile`
-key ([configuration reference](config.md)).
+unknown key or an invalid value, naming the line and column. An unknown `--profile` is a usage
+error. `--profile` wins over the config's `profile` key ([configuration reference](config.md)).
 
 The daemon writes its log on stderr. Under the service, stderr is `~/Library/Logs/maq/daemon.log`;
 read it with `tail -F ~/Library/Logs/maq/daemon.log`. Each line starts with `maq:` and a UTC time,
