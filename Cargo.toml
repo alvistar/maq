@@ -1,6 +1,6 @@
 [package]
 name = "maq"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Memory-aware queue for long commands on one Mac"
 repository = "https://github.com/alvistar/maq.git"
