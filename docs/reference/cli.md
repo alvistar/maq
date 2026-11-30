@@ -100,38 +100,46 @@ ID	STATE	REQUEST	RESERVATION	FOOTPRINT	WAIT (MS)	ATTEMPT	CWD	COMMAND
 `maq status` does not retry: with no daemon it fails at once, for example with
 `maq: No such file or directory (os error 2)`, and exits 125.
 
-## `maq service install | uninstall`
+## `maq service install [--log <path>] [--purge] | uninstall [--purge]`
 
 `install` writes `~/Library/LaunchAgents/maq.plist` (label `maq`, `RunAtLoad`, `KeepAlive`, program
-`/opt/homebrew/bin/maq daemon`, log file `~/Library/Logs/maq/daemon.log`) and loads it. When the
+`/opt/homebrew/bin/maq daemon`) and loads it. The log file is `--log`, else the config's `log_file`,
+by default `~/Library/Logs/maq/daemon.log`; `install` creates its directory, and an invalid
+`config.toml` makes it fail. When the
 agent is already loaded, it unloads it and loads the new plist, so a changed plist takes effect. If
 launchd refuses to load it again, `install` exits non-zero with `maq is not loaded: …`: run it again.
 Run it again after `brew upgrade maq` and after each change to `config.toml`. It is safe with jobs
 running. `uninstall` unloads the agent and removes the plist. Both refuse to run as root.
 
+maq never deletes a log on its own. When `install` moves the log to another path, or on
+`uninstall`, it asks on the terminal `maq: delete the daemon's old log … and ….1? [y/N]`. Without
+a terminal (a script, an agent) it keeps them and prints `maq: the daemon's old log stays at …`.
+`--purge` deletes them without asking.
+
 The plist starts `/opt/homebrew/bin/maq`, the Homebrew path. A `maq` installed elsewhere needs its
 own LaunchAgent.
 
-## `maq daemon [--profile cautious|balanced|packed]`
+## `maq daemon [--profile cautious|balanced|packed] [--log <path>]`
 
 The daemon itself. The service runs it; run it by hand only to test or to read its log. It reads
 `~/Library/Application Support/maq/config.toml` at start and refuses to start, with exit 125, on an
 unknown key or an invalid value, naming the line and column. An unknown `--profile` is a usage
-error. `--profile` wins over the config's `profile` key ([configuration reference](config.md)).
+error. `--profile` wins over the config's `profile` key, and `--log` (the plist passes it) over
+`log_file` ([configuration reference](config.md)).
 
-The daemon writes its log on stderr. Under the service, stderr is `~/Library/Logs/maq/daemon.log`;
-read it with `tail -F ~/Library/Logs/maq/daemon.log`. Each line starts with `maq:` and a UTC time,
+The daemon writes its log on stderr. Under the service, stderr is the log file, by default
+`~/Library/Logs/maq/daemon.log`; read it with `tail -F ~/Library/Logs/maq/daemon.log`. Each line starts with `maq:` and a UTC time,
 for example `maq: 2026-11-30T10:00:00.250Z gate closed`. The log holds:
 
 - a `pressure nc/c=… level=…` line and a `cliff counters=… delta=… over …s` line at start and
-  every 60 seconds on a calm Mac. The delta names the span it covers;
+  every `log_snapshot_interval` (60 s) on a calm Mac. The delta names the span it covers;
 - the same pair every second while the Mac is under strain (pressure level not normal, nc/c under
-  `gate_close_ratio`, a compressor counter over 50 % of its limit, a frozen job, or cliff near),
-  preceded by the 30 seconds before the strain began;
+  `gate_close_ratio`, a compressor counter over `log_arm_compressor_ratio` (50 %) of its limit, a
+  frozen job, or cliff near), preceded by the `log_ring` (30 s) before the strain began;
 - a line for each gate change, freeze, resume and cliff kill, with the job, the serial and the
   outcome (`applied`, `refused by the kernel`, or `outcome unknown` with its reason when the client did not answer);
 - `cliff near: no eligible queue job to kill …`, read failures, and a startup error such as an
   invalid `config.toml`.
 
-Past 20 MiB the daemon moves the log to `daemon.log.1`, replacing the previous one, and starts
-`daemon.log` again. A line `skipped N tick report(s)` means the writer fell behind and lost them.
+Past `log_max_size` (20 MiB) the daemon moves the log's tail to `daemon.log.1`, replacing the
+previous one, and starts `daemon.log` again. A line `skipped N tick report(s)` means the writer fell behind and lost them.

@@ -9,8 +9,8 @@ use std::time::SystemTime;
 
 use crate::cli::diagnostic;
 
-/// Past this size the daemon moves its log to `daemon.log.1` and starts it again.
-pub(crate) const CAP: u64 = 20 * 1024 * 1024;
+/// The cap before the config is read, for the error that stops the daemon at startup.
+const STARTUP_CAP: u64 = 20 * 1024 * 1024;
 
 /// UTC wall-clock time to the millisecond, so a line in the file can measure a margin.
 pub(crate) fn stamp(at: SystemTime) -> String {
@@ -39,27 +39,32 @@ pub(crate) fn stamp(at: SystemTime) -> String {
     )
 }
 
-/// The diagnostics writer: each message goes to stderr, and stderr stays under `CAP` when it is
-/// the service's log file.
+/// The diagnostics writer: each message goes to stderr, and stderr stays under `limit` when it
+/// is the service's log file.
 pub(crate) struct Writer {
     stderr: Option<File>,
     path: Option<PathBuf>,
+    limit: u64,
 }
 
 impl Writer {
-    pub(crate) fn new(path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(path: Option<PathBuf>, limit: u64) -> Self {
         let stderr = io::stderr()
             .as_fd()
             .try_clone_to_owned()
             .ok()
             .map(File::from);
-        Self { stderr, path }
+        Self {
+            stderr,
+            path,
+            limit,
+        }
     }
 
     pub(crate) fn write(&self, message: impl std::fmt::Display) {
         diagnostic(message);
         if let (Some(stderr), Some(path)) = (&self.stderr, &self.path)
-            && let Err(error) = cap(stderr, path, CAP)
+            && let Err(error) = cap(stderr, path, self.limit)
         {
             diagnostic(format_args!(
                 "{} could not cap {}: {error}",
@@ -70,19 +75,16 @@ impl Writer {
     }
 }
 
-/// Writes the error that stopped the daemon. launchd restarts a failing daemon again and
-/// again, so this line goes through the cap as well.
-pub(crate) fn startup_failure(error: &io::Error) {
-    let path = crate::cli::home()
-        .ok()
-        .map(|home| crate::service::log_path(&home));
+/// Writes the error that stopped the daemon to `path`, the log the plist names. launchd
+/// restarts a failing daemon again and again, so this line goes through the cap as well.
+pub(crate) fn startup_failure(error: &io::Error, path: Option<PathBuf>) {
     let at = stamp(SystemTime::now());
     let lines: Vec<_> = error
         .to_string()
         .lines()
         .map(|line| format!("{at} {line}"))
         .collect();
-    Writer::new(path).write(lines.join("\n"));
+    Writer::new(path, STARTUP_CAP).write(lines.join("\n"));
 }
 
 /// When `stderr` is the file at `path` and has grown past `limit`, copy its last `limit` bytes

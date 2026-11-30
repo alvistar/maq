@@ -22,7 +22,6 @@ use crate::protocol::{
     self, ClientMessage, DaemonMessage, Frame, PREVIOUS_VERSION, Reason, VERSION,
 };
 use crate::queue::{GroupControl, JobId, Queue, Replies};
-use crate::service;
 
 enum Event {
     Message(JobId, ClientMessage, Replies),
@@ -31,12 +30,6 @@ enum Event {
 
 struct SocketFile(PathBuf);
 
-/// Ticks kept in memory: the arming tick and the 30 before it, written when the log arms.
-const RING: usize = 31;
-/// A green, idle Mac still gets a full line pair this often, in ticks.
-const SNAPSHOT_EVERY: u64 = 60;
-/// A compressor counter over this share of its limit arms the log, well before the cliff.
-const ARM_COMPRESSOR_RATIO: f64 = 0.5;
 /// Notices held while the sink is backed up; past this they are counted as lost.
 const PENDING_NOTICES: usize = 64;
 
@@ -50,11 +43,15 @@ struct Sample {
     wanted: bool,
 }
 
-/// The daemon's log policy (#18): a snapshot every `SNAPSHOT_EVERY` ticks, every tick while
-/// armed, the `RING` ticks before arming, and notices as they happen.
+/// The daemon's log policy (#18): a snapshot every `log_snapshot_interval`, every tick while
+/// armed, the `log_ring` before arming, and notices as they happen.
 struct TickLog {
     sink: SyncSender<String>,
     ring: VecDeque<Sample>,
+    /// Ticks kept in memory: the arming tick and the `log_ring` before it.
+    ring_size: usize,
+    /// A green, idle Mac still gets a full line pair this often, in ticks.
+    snapshot_every: u64,
     seq: u64,
     /// The last sample the sink took, and the last one meant to be written.
     written: Option<u64>,
@@ -70,10 +67,15 @@ struct TickLog {
 }
 
 impl TickLog {
-    fn new(sink: SyncSender<String>) -> Self {
+    fn new(sink: SyncSender<String>, config: &Config) -> Self {
+        // Whole ticks, at least one; validation bounds the ring at 10 minutes.
+        let ticks = |span: Duration| (span.as_millis() / config.tick.as_millis()).max(1);
+        let ring_size = usize::try_from(ticks(config.log_ring)).unwrap_or(usize::MAX) + 1;
         Self {
             sink,
-            ring: VecDeque::with_capacity(RING + 1),
+            ring: VecDeque::with_capacity(ring_size + 1),
+            ring_size,
+            snapshot_every: u64::try_from(ticks(config.log_snapshot_interval)).unwrap_or(u64::MAX),
             seq: 0,
             written: None,
             wanted: None,
@@ -103,7 +105,7 @@ impl TickLog {
             || failure_changed
             || self
                 .wanted
-                .is_none_or(|wanted| sample.seq - wanted >= SNAPSHOT_EVERY);
+                .is_none_or(|wanted| sample.seq - wanted >= self.snapshot_every);
         if sample.wanted {
             self.wanted = Some(sample.seq);
         }
@@ -117,7 +119,7 @@ impl TickLog {
                 }
             }
         }
-        while self.ring.len() > RING {
+        while self.ring.len() > self.ring_size {
             let old = self.ring.pop_front().expect("the ring is over its size");
             if old.wanted && self.unwritten(&old) {
                 self.lost += 1;
@@ -222,8 +224,9 @@ fn armed(
         clippy::cast_precision_loss,
         reason = "the kernel supplies u32 compressor counts"
     )]
-    let high =
-        |used: u64, limit: u64| limit != 0 && used as f64 / limit as f64 > ARM_COMPRESSOR_RATIO;
+    let high = |used: u64, limit: u64| {
+        limit != 0 && used as f64 / limit as f64 > config.log_arm_compressor_ratio
+    };
     frozen
         || cliff_near
         || pressure.is_some_and(|pressure| {
@@ -311,8 +314,11 @@ async fn serve(
     let counters = ffi::MacCounters;
     // A slow or undrained diagnostics sink must not stop the queue owner.
     let (sink, output) = sync_channel::<String>(8);
-    let mut log = TickLog::new(sink);
-    let writer = Writer::new(cli::home().ok().map(|home| service::log_path(&home)));
+    let mut log = TickLog::new(sink, queue.config());
+    let writer = Writer::new(
+        cli::home().ok().map(|home| queue.config().log_path(&home)),
+        queue.config().log_max_size,
+    );
     std::thread::Builder::new()
         .name("maq diagnostics".into())
         .spawn(move || {
@@ -614,7 +620,7 @@ mod tests {
         };
         let mut queue = Queue::new(Config::default(), 100);
         let (sink, output) = sync_channel(1);
-        let mut log = TickLog::new(sink);
+        let mut log = TickLog::new(sink, queue.config());
         let mut check = |second, counters, near| {
             let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second);
             sample_tick(&mut queue, &Counters(counters), &mut log, now);
@@ -742,10 +748,14 @@ mod tests {
 
     impl Ticks {
         fn new(capacity: usize) -> Self {
+            Self::configured(capacity, Config::default())
+        }
+
+        fn configured(capacity: usize, config: Config) -> Self {
             let (sink, output) = sync_channel(capacity);
             Self {
-                queue: Queue::new(Config::default(), 100),
-                log: TickLog::new(sink),
+                log: TickLog::new(sink, &config),
+                queue: Queue::new(config, 100),
                 output,
             }
         }
@@ -824,6 +834,35 @@ mod tests {
             calm[59].is_some(),
             "a snapshot 60 ticks after the last line"
         );
+    }
+
+    #[test]
+    fn the_log_settings_set_the_ring_the_snapshot_and_the_arming_share() {
+        let config = Config {
+            log_ring: Duration::from_secs(5),
+            log_snapshot_interval: Duration::from_secs(10),
+            log_arm_compressor_ratio: 0.9,
+            ..Config::default()
+        };
+        let mut ticks = Ticks::configured(64, config);
+        let busy_compressor = Mac {
+            segments: 60,
+            ..Mac::green()
+        };
+        let idle = ticks.run(&busy_compressor, 0..=29);
+        let written: Vec<_> = (0..30).filter(|&at| idle[at].is_some()).collect();
+        assert_eq!(written, [0, 10, 20]);
+        let warning = Mac {
+            level: PressureLevel::Warning,
+            ..Mac::green()
+        };
+        let armed = ticks.run(&warning, 30..=30);
+        let first = armed[0].as_ref().expect("the arming tick writes");
+        assert!(!first.contains("00:00:24.000Z"), "{first}");
+        for at in 25..=30 {
+            let stamp = format!("1970-01-01T00:00:{at:02}.000Z cliff counters=");
+            assert!(first.contains(&stamp), "{stamp} absent: {first}");
+        }
     }
 
     #[test]

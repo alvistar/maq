@@ -8,13 +8,18 @@ use std::time::Duration;
 
 use crate::{cli, ffi};
 
-/// The service's stderr and stdout, under the user's home: launchd expands neither `~` nor `$HOME`.
-pub(crate) fn log_path(home: &Path) -> PathBuf {
-    home.join("Library/Logs/maq/daemon.log")
+/// What `maq service` does; `log` is the daemon's log file, already absolute.
+pub(crate) enum Operation {
+    Install { log: PathBuf },
+    Uninstall,
 }
 
-fn agent_plist(home: &Path) -> String {
-    let log = escape(&log_path(home).to_string_lossy());
+/// Answers "delete these logs?": `None` when nobody can answer (no terminal).
+pub(crate) type Confirm<'a> = &'a dyn Fn(&Path) -> Option<bool>;
+
+/// The plist names the log twice: as stderr for launchd and as `--log` for the daemon's cap.
+fn agent_plist(log: &Path) -> String {
+    let log = escape(&log.to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -26,6 +31,8 @@ fn agent_plist(home: &Path) -> String {
     <array>
         <string>/opt/homebrew/bin/maq</string>
         <string>daemon</string>
+        <string>--log</string>
+        <string>{log}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -47,13 +54,65 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(crate) fn run(home: &Path, install: bool, dry_run: bool) -> io::Result<()> {
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// The log file an installed plist names, if any.
+fn installed_log(plist: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(plist).ok()?;
+    let (_, rest) = text.split_once("<key>StandardErrorPath</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (log, _) = rest.split_once("</string>")?;
+    Some(PathBuf::from(unescape(log)))
+}
+
+/// The log and its capped tail, `<log>.1`.
+fn log_files(log: &Path) -> [PathBuf; 2] {
+    let mut tail = log.as_os_str().to_owned();
+    tail.push(".1");
+    [log.to_path_buf(), PathBuf::from(tail)]
+}
+
+/// Deletes a log maq no longer writes, with `--purge` or on a yes; otherwise says where it stays.
+fn retire_logs(log: &Path, purge: bool, confirm: Confirm) -> io::Result<()> {
+    let present: Vec<_> = log_files(log)
+        .into_iter()
+        .filter(|file| file.exists())
+        .collect();
+    if present.is_empty() {
+        return Ok(());
+    }
+    if purge || confirm(log) == Some(true) {
+        for file in present {
+            fs::remove_file(file)?;
+        }
+    } else {
+        cli::diagnostic(format_args!(
+            "the daemon's old log stays at {}",
+            log.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn run(
+    home: &Path,
+    operation: &Operation,
+    purge: bool,
+    dry_run: bool,
+    confirm: Confirm,
+) -> io::Result<()> {
     run_with(
         home,
-        install,
+        operation,
+        purge,
         dry_run,
         |args| Command::new("/bin/launchctl").args(args).output(),
         thread::sleep,
+        confirm,
     )
 }
 
@@ -64,10 +123,12 @@ const RELOAD_PAUSE: Duration = Duration::from_millis(100);
 
 fn run_with(
     home: &Path,
-    install: bool,
+    operation: &Operation,
+    purge: bool,
     dry_run: bool,
     launch: impl Fn(&[&OsStr]) -> io::Result<Output>,
     pause: impl Fn(Duration),
+    confirm: Confirm,
 ) -> io::Result<()> {
     let uid = ffi::effective_user();
     if uid == 0 {
@@ -82,16 +143,16 @@ fn run_with(
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/maq");
 
-    if install {
+    let old_log = installed_log(&plist);
+    if let Operation::Install { log } = operation {
         fs::create_dir_all(&agents)?;
         // launchd would create a missing log directory with mode 0744.
-        fs::create_dir_all(
-            log_path(home)
-                .parent()
-                .expect("the log path has a directory"),
-        )?;
+        let directory = log.parent().expect("an absolute log path has a directory");
+        fs::create_dir_all(directory).map_err(|error| {
+            io::Error::other(format!("cannot create {}: {error}", directory.display()))
+        })?;
         let mut staging = tempfile::NamedTempFile::new_in(&agents)?;
-        staging.write_all(agent_plist(home).as_bytes())?;
+        staging.write_all(agent_plist(log).as_bytes())?;
         staging.persist(&plist)?;
         if !dry_run {
             // `kickstart -k` would restart the definition launchd already holds, not this plist.
@@ -101,6 +162,9 @@ fn run_with(
             }
             bootstrap(&launch, &domain, &plist, &pause)?;
         }
+        if let Some(old) = old_log.filter(|old| old != log) {
+            retire_logs(&old, purge, confirm)?;
+        }
     } else {
         if !dry_run && loaded(&launch, &service)? {
             launchctl(&launch, &[OsStr::new("bootout"), OsStr::new(&service)])?;
@@ -109,6 +173,9 @@ fn run_with(
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
+        }
+        if let Some(old) = old_log {
+            retire_logs(&old, purge, confirm)?;
         }
     }
     Ok(())
@@ -193,6 +260,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
+    fn install(home: &Path) -> Operation {
+        Operation::Install {
+            log: home.join("Library/Logs/maq/daemon.log"),
+        }
+    }
+
     fn exit(code: i32) -> Output {
         Output {
             status: ExitStatus::from_raw(code << 8),
@@ -209,7 +282,8 @@ mod tests {
         let state = std::sync::Mutex::new((true, lingering, refusals));
         let result = run_with(
             home.path(),
-            true,
+            &install(home.path()),
+            false,
             false,
             |args| {
                 let operation = args[0].to_string_lossy().into_owned();
@@ -236,6 +310,7 @@ mod tests {
                 }))
             },
             |_| {},
+            &|_| None,
         );
         (result, calls.into_inner().expect("calls"))
     }
@@ -290,7 +365,8 @@ mod tests {
             let install = scope.spawn(move || {
                 run_with(
                     home,
-                    true,
+                    &install(home),
+                    false,
                     false,
                     |args| match args[0].to_str() {
                         Some("print") => Ok(exit(113)),
@@ -303,6 +379,7 @@ mod tests {
                         operation => panic!("unexpected install operation {operation:?}"),
                     },
                     |_| {},
+                    &|_| None,
                 )
             });
             bootstrap_started
@@ -312,6 +389,7 @@ mod tests {
                 uninstalling.send(()).expect("starting uninstall");
                 run_with(
                     home,
+                    &Operation::Uninstall,
                     false,
                     false,
                     |args| match args[0].to_str() {
@@ -327,6 +405,7 @@ mod tests {
                         operation => panic!("unexpected uninstall operation {operation:?}"),
                     },
                     |_| {},
+                    &|_| None,
                 )
             });
             uninstall_started
@@ -345,5 +424,151 @@ mod tests {
             assert!(!loaded.load(Ordering::SeqCst));
             assert!(!home.join("Library/LaunchAgents/maq.plist").exists());
         });
+    }
+
+    /// Runs an operation against a launchd that loads and unloads at once.
+    fn quick(
+        home: &Path,
+        operation: &Operation,
+        purge: bool,
+        answer: Option<bool>,
+    ) -> Vec<PathBuf> {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let loaded = AtomicBool::new(false);
+        run_with(
+            home,
+            operation,
+            purge,
+            false,
+            |args| {
+                let code = match args[0].to_str() {
+                    Some("print") => {
+                        if loaded.load(Ordering::SeqCst) {
+                            0
+                        } else {
+                            113
+                        }
+                    }
+                    Some("bootstrap") => {
+                        loaded.store(true, Ordering::SeqCst);
+                        0
+                    }
+                    Some("bootout") => {
+                        loaded.store(false, Ordering::SeqCst);
+                        0
+                    }
+                    operation => panic!("unexpected operation {operation:?}"),
+                };
+                Ok(exit(code))
+            },
+            |_| {},
+            &|log| {
+                asked.lock().expect("asked").push(log.to_path_buf());
+                answer
+            },
+        )
+        .expect("service operation");
+        asked.into_inner().expect("asked")
+    }
+
+    fn write_logs(log: &Path) {
+        fs::create_dir_all(log.parent().expect("log directory")).expect("log directory");
+        for file in log_files(log) {
+            fs::write(file, "a line\n").expect("log");
+        }
+    }
+
+    #[test]
+    fn the_plist_names_the_log_for_launchd_and_for_the_daemon() {
+        let home = tempfile::tempdir().expect("test HOME");
+        let log = home.path().join("logs & more/maq.log");
+        quick(
+            home.path(),
+            &Operation::Install { log: log.clone() },
+            false,
+            None,
+        );
+        let plist = home.path().join("Library/LaunchAgents/maq.plist");
+        let text = fs::read_to_string(&plist).expect("plist");
+        let escaped = escape(&log.to_string_lossy());
+        assert!(
+            text.contains(&format!(
+                "<string>--log</string>\n        <string>{escaped}</string>"
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches(&format!("<string>{escaped}</string>")).count(),
+            3,
+            "{text}"
+        );
+        assert_eq!(installed_log(&plist), Some(log.clone()));
+        assert!(log.parent().expect("log directory").is_dir());
+    }
+
+    #[test]
+    fn a_new_log_path_asks_before_deleting_the_old_log() {
+        for (answer, purge, kept) in [
+            (None, false, true),
+            (Some(false), false, true),
+            (Some(true), false, false),
+            (None, true, false),
+        ] {
+            let home = tempfile::tempdir().expect("test HOME");
+            let old = home.path().join("old/daemon.log");
+            quick(
+                home.path(),
+                &Operation::Install { log: old.clone() },
+                false,
+                None,
+            );
+            write_logs(&old);
+            let new = home.path().join("new/daemon.log");
+            let asked = quick(home.path(), &Operation::Install { log: new }, purge, answer);
+            assert_eq!(asked, if purge { vec![] } else { vec![old.clone()] });
+            for file in log_files(&old) {
+                assert_eq!(
+                    file.exists(),
+                    kept,
+                    "{answer:?} {purge}: {}",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reinstalling_on_the_same_path_never_asks() {
+        let home = tempfile::tempdir().expect("test HOME");
+        quick(home.path(), &install(home.path()), false, None);
+        write_logs(&home.path().join("Library/Logs/maq/daemon.log"));
+        assert_eq!(
+            quick(home.path(), &install(home.path()), false, Some(true)),
+            Vec::<PathBuf>::new()
+        );
+        assert!(home.path().join("Library/Logs/maq/daemon.log").exists());
+    }
+
+    #[test]
+    fn uninstall_asks_before_deleting_the_log() {
+        for (answer, purge, kept) in [
+            (None, false, true),
+            (Some(true), false, false),
+            (None, true, false),
+        ] {
+            let home = tempfile::tempdir().expect("test HOME");
+            let log = home.path().join("Library/Logs/maq/daemon.log");
+            quick(home.path(), &install(home.path()), false, None);
+            write_logs(&log);
+            quick(home.path(), &Operation::Uninstall, purge, answer);
+            for file in log_files(&log) {
+                assert_eq!(
+                    file.exists(),
+                    kept,
+                    "{answer:?} {purge}: {}",
+                    file.display()
+                );
+            }
+        }
     }
 }

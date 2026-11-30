@@ -67,11 +67,15 @@ confirms the group has exited. `--json` gives the same fields plus `cpu_seconds`
 (user + system time summed over the job's process group, evidence only). If the most recent read
 failed, the job keeps its last reservation and the current footprint and CPU time are unavailable.
 
-### `maq service install | uninstall`
+### `maq service install [--log <path>] [--purge] | uninstall [--purge]`
 
 `install` writes `~/Library/LaunchAgents/maq.plist` (label `maq`, `RunAtLoad`, `KeepAlive`, program
-`/opt/homebrew/bin/maq daemon`, `StandardErrorPath` and `StandardOutPath` at the absolute
-`~/Library/Logs/maq/daemon.log`, a directory `install` creates) and loads it. A loaded agent is reloaded:
+`/opt/homebrew/bin/maq daemon --log <log>`, `StandardErrorPath` and `StandardOutPath` at `<log>`, a
+directory `install` creates) and loads it. `<log>` is `--log`, else the config's `log_file` (§12), with
+`~/` expanded because launchd expands neither `~` nor `$HOME`; so `install` reads the config and fails
+on an invalid one. When the plist named another log, or on `uninstall`, maq asks on a terminal whether
+to delete that log and its `.1`; without a terminal it keeps them and says where; `--purge` deletes
+them without asking. A loaded agent is reloaded:
 `bootout`, wait until `launchctl print` no longer finds it, then `bootstrap` with retries, because
 `kickstart -k` restarts the definition launchd already holds. If `bootstrap` still fails, nothing is
 loaded and `install` exits non-zero saying so. Idempotent; safe with jobs running (§7). `uninstall` unloads and removes the plist. An empty lock file in the user's maq
@@ -232,15 +236,16 @@ Each tick reads:
   admission keeps running and the next report identifies the gap covered by its delta.
 
 **Log** (stderr, the service's `daemon.log`; [#18](https://github.com/alvistar/maq/issues/18)). Each line
-carries a UTC wall-clock time. A pressure and cliff snapshot at start and every 60 ticks; every tick while
-**armed** (pressure level not normal, nc/c under `gate_close_ratio`, a compressor ratio over 50 %, a frozen
-job, or cliff near), preceded by an in-memory ring of the 30 ticks before arming; a line at each gate change
+carries a UTC wall-clock time. A pressure and cliff snapshot at start and every `log_snapshot_interval`;
+every tick while **armed** (pressure level not normal, nc/c under `gate_close_ratio`, a compressor ratio over
+`log_arm_compressor_ratio`, a frozen job, or cliff near), preceded by an in-memory ring of the
+`log_ring` before arming; a line at each gate change
 and at each freeze, resume and cliff kill outcome (applied, refused, or unknown with its reason: the
 authorization expired, the client disconnected, the job finished or its owner redeclared). A delta names
 the span since the last written counters; `skipped N` counts only tick lines lost to a backed-up sink,
 never lines left out on purpose, and `lost N notice(s)` counts notices past a 64-line backlog. A read failure is written when it starts or changes, and its
-recovery writes a full baseline. Past 20 MiB the writer copies the tail to `daemon.log.1` and truncates the
-file in place: launchd opened it in append mode, so no reopen is needed.
+recovery writes a full baseline. Past `log_max_size` the writer copies the tail to `<log>.1` and truncates
+the file in place: launchd opened it in append mode, so no reopen is needed.
 
 ([Admission parameters…](https://github.com/alvistar/guardrails/issues/17),
 [cliff signal](https://github.com/alvistar/guardrails/issues/18))
@@ -371,6 +376,11 @@ so, with the Mac otherwise green, closed it on each dip and held the queue at 26
 | `cliff_kill_interval` | `"10s"` |
 | `max_attempts` | `2` |
 | `nice` | `0` |
+| `log_file` | `"~/Library/Logs/maq/daemon.log"` (absolute or `~/`; read by `maq service install`) |
+| `log_max_size` | `"20M"` (at least `"1M"`) |
+| `log_ring` | `"30s"` (one tick to `"10m"`) |
+| `log_snapshot_interval` | `"60s"` (at least one tick) |
+| `log_arm_compressor_ratio` | `0.5` (in (0, 1]) |
 
 ## 13. The `q` client (in `alvistar/guardrails`)
 

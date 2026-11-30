@@ -1374,12 +1374,21 @@ fn service_install_is_idempotent_with_a_live_job_and_uninstall_removes_the_plist
         let entry = format!("<key>{key}</key>\n    <string>{}</string>", log.display());
         assert!(first.contains(&entry), "{entry} absent: {first}");
     }
+    let daemon_log = format!(
+        "<string>--log</string>\n        <string>{}</string>",
+        log.display()
+    );
+    assert!(first.contains(&daemon_log), "{daemon_log} absent: {first}");
     assert!(log.parent().expect("log directory").is_dir());
     service("install");
     assert_eq!(first, fs::read_to_string(&plist).expect("same plist"));
     service("uninstall");
     service("uninstall");
     assert!(!plist.exists());
+    assert!(
+        log.parent().expect("log directory").is_dir(),
+        "uninstall keeps the logs"
+    );
     job.release();
     assert!(job.finish().status.success());
     fs::remove_dir(agents).expect("remove test LaunchAgents");
@@ -1851,5 +1860,66 @@ fn help_prints_every_command_and_usage_errors_exit_125() {
             !stderr.is_empty() && stderr.lines().all(|line| line.starts_with("maq:")),
             "{args:?}: {stderr}"
         );
+    }
+}
+
+#[test]
+fn service_install_takes_the_log_from_the_option_then_the_config() {
+    let daemon = Daemon::start();
+    let config = daemon
+        .dir
+        .join("Library/Application Support/maq/config.toml");
+    let install = |args: &[&str]| {
+        daemon
+            .maq()
+            .env("HOME", &daemon.dir)
+            .env("MAQ_SERVICE_DRY_RUN", "1")
+            .args(["service", "install"])
+            .args(args)
+            .output()
+            .expect("maq service install")
+    };
+    let plist = daemon.dir.join("Library/LaunchAgents/maq.plist");
+    let named = |log: &str| {
+        let text = fs::read_to_string(&plist).expect("plist");
+        let path = daemon.dir.join(log);
+        text.contains(&format!(
+            "<key>StandardErrorPath</key>\n    <string>{}</string>",
+            path.display()
+        )) && text.contains(&format!(
+            "<string>--log</string>\n        <string>{}</string>",
+            path.display()
+        ))
+    };
+    fs::write(&config, "log_file = \"~/from-config/maq.log\"").expect("write config");
+    assert!(install(&[]).status.success());
+    assert!(named("from-config/maq.log"));
+    assert!(
+        install(&["--log", "~/from-option/maq.log"])
+            .status
+            .success()
+    );
+    assert!(named("from-option/maq.log"));
+    for invalid in [&["--log", "relative.log"][..], &["--purge", "--log"][..]] {
+        assert_eq!(install(invalid).status.code(), Some(125), "{invalid:?}");
+    }
+    fs::write(&config, "log_file = \"relative.log\"").expect("write config");
+    let output = install(&[]);
+    assert_eq!(output.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("config.toml"));
+    assert!(
+        named("from-option/maq.log"),
+        "a failed install leaves the plist"
+    );
+    let _ = fs::remove_file(&config);
+    let _ = fs::remove_file(&plist);
+    let _ = fs::remove_dir(daemon.dir.join("Library/LaunchAgents"));
+    for directory in [
+        "from-config",
+        "from-option",
+        "Library/Logs/maq",
+        "Library/Logs",
+    ] {
+        let _ = fs::remove_dir(daemon.dir.join(directory));
     }
 }
