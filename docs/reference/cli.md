@@ -1,7 +1,9 @@
 # CLI reference
 
-`maq` has four commands. Any other first argument, `--help` included, prints
-`maq: usage: maq <run|status|service|daemon>` and exits 125. [`SPEC.md`](../../SPEC.md) §3–§6 is
+`maq` has four commands. `maq --help` lists them and `maq <command> --help` describes one; both
+exit 0, and so does `maq --version`. A usage error (an unknown command or option, a missing `--`,
+a bad value) prints the reason and the usage to stderr, each line starting with `maq:`, and exits
+125. [`SPEC.md`](../../SPEC.md) §3–§6 is
 the contract behind this page.
 
 ## `maq run [--mem <n>G|<n>M] -- <command> [args…]`

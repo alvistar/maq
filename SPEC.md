@@ -78,7 +78,10 @@ support directory serializes the service commands. Upgrade: `brew upgrade maq &&
 ### `maq daemon [--profile <name>]`
 
 The daemon itself, run by launchd as the user (never root). `--profile` chooses the profile (§12) and wins
-over the config's `profile` key; an unknown name fails startup.
+over the config's `profile` key; an unknown name is a usage error.
+
+**Command line.** clap parses it. `--help` and `--version` print to stdout and exit 0; a usage error
+prints to stderr, each line prefixed `maq:`, and exits 125.
 
 ## 4. Exit codes and stderr of `maq run`
 
@@ -320,7 +323,9 @@ again, because the paused client may still deliver the old kill. The brake and a
 ## 12. Config
 
 `~/Library/Application Support/maq/config.toml`; every key optional, its default in the binary; read at
-daemon start (`maq service install` restarts it). Unknown keys and invalid values fail startup.
+daemon start (`maq service install` restarts it). Unknown keys and invalid values fail startup, naming
+the line and column. Layers, highest first: `--profile`, the file, the profile's keys, the defaults
+(confique).
 Memory strings use integer `G` or `M` units. Durations use integer `s`, `m` or `h` units.
 
 **Profiles.** `profile` names a set of thresholds; the default is `balanced`. A key written in the config
@@ -377,7 +382,7 @@ flags (no JVM settings). Wiring `q-setup` to install maq is out of scope.
 ## 14. Release
 
 Repo `alvistar/maq`, public, Rust (`libc` crate for `proc_pid_rusage`, `sysctlbyname`,
-`host_statistics64`, `killpg`). `versioning` convention: `VERSION` at the root, Keep a Changelog,
+`host_statistics64`, `killpg`; `clap` for the command line, `confique` for `config.toml`). `versioning` convention: `VERSION` at the root, Keep a Changelog,
 tag == VERSION gate. `dist` (cargo-dist) builds `aarch64-apple-darwin` and updates the formula in
 `alvistar/homebrew-tap`; the formula has no `service` block.
 

@@ -12,7 +12,7 @@ sources: []
 code_refs:
 - Cargo.toml
 - rust-toolchain.toml
-last_updated: 2026-11-28
+last_updated: 2026-11-30
 stale_after: 2027-05-28
 ---
 
@@ -26,6 +26,7 @@ stale_after: 2027-05-28
 ## Key Libraries
 
 - **`libc`** — the only way maq reaches the kernel: `proc_pid_rusage` (footprint, CPU time), `proc_listpids` (processes of a pgid), `host_statistics64` (nc/c), `sysctlbyname` (pressure level, compressor, swap), `killpg`, `getpeereid`. No higher-level crate hides these calls.
+- **`clap` and `confique`** — the command line and the `config.toml` layers; why, and the traps of each: [clap-and-confique-for-cli-and-config](/decisions/clap-and-confique-for-cli-and-config.md).
 - **launchd** — runs the daemon as a user LaunchAgent that `maq service install` writes; see [user-launchagent-no-root](/decisions/user-launchagent-no-root.md).
 
 ## What We Deliberately Do NOT Use

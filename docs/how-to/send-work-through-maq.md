@@ -59,7 +59,7 @@ Raise `--mem` for that command.
 | What you see | Cause and fix |
 |---|---|
 | `maq: no --mem specified, requesting 4G` | No `--mem`: the job asks for `default_request` (4 GiB). Add `--mem`. |
-| `maq: --mem requires an integer followed by G or M` (exit 125) | `--mem 6` or `--mem 6GB`. Write `6G`. |
+| `maq: error: invalid value '6' for '--mem <SIZE>': expected an integer followed by G or M` (exit 125) | `--mem 6` or `--mem 6GB`. Write `6G`. |
 | `maq: daemon did not respond, run maq service install` (exit 125) | The daemon is not running. `maq run` tried for 30 s and did not run the command. Run `maq service install`. |
 | `maq: waiting for the pressure gate` | macOS is under memory pressure, from the queue or from other apps. The job starts when pressure drops. |
 | `maq: waiting behind the head` | The oldest waiting job has waited more than 10 min, so nothing else starts until it fits. |
