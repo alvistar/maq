@@ -267,14 +267,15 @@ pub(crate) fn log_file_form(value: &str) -> Result<PathBuf, &'static str> {
     let under_home = value
         .strip_prefix("~/")
         .is_some_and(|rest| !rest.is_empty());
-    if under_home || value.starts_with('/') {
+    let names_a_file = !value.ends_with('/') && Path::new(value).file_name().is_some();
+    if (under_home || value.starts_with('/')) && names_a_file {
         Ok(PathBuf::from(value))
     } else {
-        Err("expected an absolute path or one starting with ~/")
+        Err("expected a file path, absolute or starting with ~/")
     }
 }
 
-pub(crate) fn expand_log_file(path: &Path, home: &Path) -> PathBuf {
+fn expand_log_file(path: &Path, home: &Path) -> PathBuf {
     path.strip_prefix("~")
         .map_or_else(|_| path.to_path_buf(), |rest| home.join(rest))
 }
@@ -490,7 +491,18 @@ log_arm_compressor_ratio = 0.5
             let config = Config::parse(&format!("log_file = \"{written}\""), None).expect(written);
             assert_eq!(config.log_path(home), PathBuf::from(resolved));
         }
-        for invalid in ["maq.log", "logs/maq.log", "~someone/maq.log", "~", ""] {
+        for invalid in [
+            "maq.log",
+            "logs/maq.log",
+            "~someone/maq.log",
+            "~",
+            "",
+            "/",
+            "~/",
+            "~//",
+            "/tmp/",
+            "/tmp/..",
+        ] {
             assert!(
                 Config::parse(&format!("log_file = \"{invalid}\""), None).is_err(),
                 "{invalid}"

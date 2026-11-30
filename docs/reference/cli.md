@@ -128,7 +128,8 @@ error. `--profile` wins over the config's `profile` key, and `--log` (the plist 
 `log_file` ([configuration reference](config.md)).
 
 The daemon writes its log on stderr. Under the service, stderr is the log file, by default
-`~/Library/Logs/maq/daemon.log`; read it with `tail -F ~/Library/Logs/maq/daemon.log`. Each line starts with `maq:` and a UTC time,
+`~/Library/Logs/maq/daemon.log`; read it with `tail -F ~/Library/Logs/maq/daemon.log` (or the
+path you set). Each line starts with `maq:` and a UTC time,
 for example `maq: 2026-11-30T10:00:00.250Z gate closed`. The log holds:
 
 - a `pressure nc/c=… level=…` line and a `cliff counters=… delta=… over …s` line at start and
@@ -141,5 +142,5 @@ for example `maq: 2026-11-30T10:00:00.250Z gate closed`. The log holds:
 - `cliff near: no eligible queue job to kill …`, read failures, and a startup error such as an
   invalid `config.toml`.
 
-Past `log_max_size` (20 MiB) the daemon moves the log's tail to `daemon.log.1`, replacing the
-previous one, and starts `daemon.log` again. A line `skipped N tick report(s)` means the writer fell behind and lost them.
+Past `log_max_size` (20 MiB) the daemon moves the log's tail to the same name with `.1` added
+(`daemon.log.1`), replacing the previous one, and starts the log again. A line `skipped N tick report(s)` means the writer fell behind and lost them.

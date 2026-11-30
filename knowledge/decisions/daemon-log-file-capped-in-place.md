@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: The daemon logs to one file, written less and capped in place
-description: Under the LaunchAgent the daemon's stderr is ~/Library/Logs/maq/daemon.log; the daemon writes every tick only while armed and truncates the file in place past a cap, with no rename rotation, no os_log and no logging crate.
+description: Under the LaunchAgent the daemon's stderr is one log file (log_file, by default ~/Library/Logs/maq/daemon.log); the daemon writes every tick only while armed and truncates the file in place past a cap, with no rename rotation, no os_log and no logging crate.
 status: stable
 date: 2026-11-29
 tags:

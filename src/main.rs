@@ -42,17 +42,16 @@ fn entry() -> io::Result<i32> {
     }
     if let Action::Service { operation } = action {
         let home = cli::home()?;
-        let (operation, purge) = match operation {
-            cli::Service::Install { log, purge } => {
-                let log = load_config(None, log)?.log_path(&home);
-                (service::Operation::Install { log }, purge)
-            }
-            cli::Service::Uninstall { purge } => (service::Operation::Uninstall, purge),
+        let operation = match operation {
+            cli::Service::Install { log, purge } => service::Operation::Install {
+                log: load_config(None, log)?.log_path(&home),
+                purge,
+            },
+            cli::Service::Uninstall { purge } => service::Operation::Uninstall { purge },
         };
         service::run(
             &home,
             &operation,
-            purge,
             env::var("MAQ_SERVICE_DRY_RUN").as_deref() == Ok("1"),
             &cli::confirm_delete,
         )?;
@@ -69,9 +68,14 @@ fn entry() -> io::Result<i32> {
                 Action::Service { .. } => unreachable!("service runs before the socket runtime"),
                 // Under the service, stderr is the log file: stamp and cap this line too.
                 Action::Daemon { profile, log } => {
+                    // The config may be what failed: the plist's `--log`, else the default.
                     let failure_log = cli::home().ok().map(|home| {
-                        let log = log.clone().unwrap_or_else(|| Config::default().log_file);
-                        config::expand_log_file(&log, &home)
+                        let defaults = Config::default();
+                        Config {
+                            log_file: log.clone().unwrap_or(defaults.log_file.clone()),
+                            ..defaults
+                        }
+                        .log_path(&home)
                     });
                     Ok(daemon(&path, profile, log).await.map_or_else(
                         |error| {

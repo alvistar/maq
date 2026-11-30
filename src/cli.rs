@@ -46,7 +46,7 @@ pub(crate) enum Action {
         #[arg(long, value_enum)]
         profile: Option<Profile>,
         /// The log file the daemon caps; it wins over the config's `log_file` key.
-        #[arg(long, value_name = "PATH", value_parser = log_arg)]
+        #[arg(long, value_name = "PATH", value_parser = crate::config::log_file_form)]
         log: Option<PathBuf>,
     },
 }
@@ -56,7 +56,7 @@ pub(crate) enum Service {
     /// Write the plist and (re)load the service.
     Install {
         /// The daemon's log file, absolute or under ~/; it wins over the config's `log_file`.
-        #[arg(long, value_name = "PATH", value_parser = log_arg)]
+        #[arg(long, value_name = "PATH", value_parser = crate::config::log_file_form)]
         log: Option<PathBuf>,
         /// Delete the log at a path the new plist no longer names, without asking.
         #[arg(long)]
@@ -75,10 +75,6 @@ pub(crate) enum Service {
 pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Action, clap::Error> {
     Cli::try_parse_from(std::iter::once(OsString::from("maq")).chain(arguments))
         .map(|cli| cli.action)
-}
-
-fn log_arg(arg: &str) -> Result<PathBuf, &'static str> {
-    crate::config::log_file_form(arg)
 }
 
 fn memory_arg(arg: &str) -> Result<u64, &'static str> {
