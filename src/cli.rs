@@ -35,12 +35,12 @@ pub(crate) enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Install or uninstall the per-user LaunchAgent that runs the daemon.
+    /// Install or uninstall the per-user launchd service that runs the daemon.
     Service {
         #[command(subcommand)]
         operation: Service,
     },
-    /// Run the daemon in the foreground (the LaunchAgent runs this).
+    /// Run the daemon in the foreground (the launchd service runs this).
     Daemon {
         /// The profile; it wins over the config's `profile` key.
         #[arg(long, value_enum)]
