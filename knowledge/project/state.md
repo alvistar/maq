@@ -28,7 +28,7 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - maq is released by tag: the tag workflow publishes the Apple Silicon archive on GitHub and the formula in `alvistar/homebrew-tap`; the current version is `VERSION` and its notes are in `CHANGELOG.md`; user docs are in `README.md` and `docs/`. [release]
 
 **Not yet built:**
-- The `q` client's new form in `alvistar/guardrails`, which calls `maq run` (`SPEC.md` §13). [spec]
+- Tuning from real runs after v1: the cliff margin, the compressor ratio, the gate and resume values, and the profiles on other Macs. [spec]
 
 **Known issues:**
 - None known.

@@ -3,7 +3,7 @@
 `maq` (memory-aware queuer) is one machine-wide queue for long commands on one Mac. Many coding agents
 start their tests, model checks and builds through it; it starts each one when its declared memory fits a
 fixed memory budget and the Mac is not under memory pressure, freezes the newest jobs when pressure rises,
-and kills one of its own jobs only at the cliff. `q` in `alvistar/guardrails` is its thin client.
+and kills one of its own jobs only at the cliff. Callers run commands through `maq run`.
 
 Every decision below comes from the wayfinder map
 [Wayfinder: memory-based admission behind q on macOS](https://github.com/alvistar/guardrails/issues/3);
@@ -14,9 +14,9 @@ Memory budget, Pressure gate, Brake, Cliff, Orphan).
 ## 1. Scope
 
 - **In:** the `maq` binary (daemon, `maq run`, `maq status`, `maq service`), its config, its Homebrew
-  release; the `q` client's new form in `alvistar/guardrails`.
+  release.
 - **Platform:** macOS on Apple Silicon only (`aarch64-apple-darwin`). No Linux build.
-- **Out:** installing maq from `q-setup` and moving machines off pueue (own effort); Linux (CI runs
+- **Out:** moving machines off pueue (own effort); Linux (CI runs
   commands directly); any CPU limit; any per-process-tree memory cap (macOS has none).
 
 ## 2. What maq promises
@@ -49,7 +49,7 @@ exits 125. No flag: the daemon's default request (4G) and a `maq:` warning on st
 per command: `--mem 12G -- ./rules.sh -j 3` declares the sum of what the script runs.
 ([Memory request…](https://github.com/alvistar/guardrails/issues/15))
 
-**Nesting.** `maq run` sets `MAQ_JOB=<id>` in the command's environment. A `maq run` (or `q`) that finds
+**Nesting.** `maq run` sets `MAQ_JOB=<id>` in the command's environment. A `maq run` that finds
 `MAQ_JOB` set, or `CI=true`, runs the command directly, without the daemon.
 
 **Daemon down.** `maq run` retries the socket for 30 s, then exits 125 with
@@ -382,12 +382,11 @@ so, with the Mac otherwise green, closed it on each dip and held the queue at 26
 | `log_snapshot_interval` | `"60s"` (at least one tick) |
 | `log_arm_compressor_ratio` | `0.5` (in (0, 1]) |
 
-## 13. The `q` client (in `alvistar/guardrails`)
+## 13. No separate client
 
-`q [--mem N] -- <command>` calls `maq run`. The old form `q <group> -- <command>` ignores the group word,
-prints a `maq:`-style warning on stderr and runs with the default request. `CI=true` and nesting run
-directly. `skills/guardrails/recipes/queue.md` moves to the new form; it prescribes no tool-specific
-flags (no JVM settings). Wiring `q-setup` to install maq is out of scope.
+maq has no client besides `maq run`: callers invoke `maq run --mem <peak> -- <command>` directly. The `q`
+wrapper once planned in `alvistar/guardrails` was dropped; that repo now suggests `maq run` for long
+commands and marks maq as experimental ([guardrails#30](https://github.com/alvistar/guardrails/pull/30)).
 
 ## 14. Release
 
