@@ -25,7 +25,7 @@ The bracket on each line says how far the claim reaches: [spec] decided and writ
 - The cliff selects a queue victim near the compressor or swap limit and retries the command at the head. [code]
 - Under the LaunchAgent the daemon logs to `log_file` (default `~/Library/Logs/maq/daemon.log`, or `install --log`), timestamped, snapshot when calm, every tick while armed, capped in place; the policy is `log_*` keys; old logs go only on a yes or `--purge`. [code]
 - A brake or cliff authorization expires after one tick; a paused `maq run` is dropped as a lost client, checked by the Quint model in `models/`. [code]
-- maq 0.1.0 is released: the tag workflow publishes the Apple Silicon archive on GitHub and the formula in `alvistar/homebrew-tap`; user docs are in `README.md` and `docs/`. [release]
+- maq is released by tag: the tag workflow publishes the Apple Silicon archive on GitHub and the formula in `alvistar/homebrew-tap`; the current version is `VERSION` and its notes are in `CHANGELOG.md`; user docs are in `README.md` and `docs/`. [release]
 
 **Not yet built:**
 - The `q` client's new form in `alvistar/guardrails`, which calls `maq run` (`SPEC.md` §13). [spec]
