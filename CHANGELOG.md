@@ -7,6 +7,10 @@ and maq uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Under the LaunchAgent the daemon's log, startup errors included, now reaches `~/Library/Logs/maq/daemon.log` instead of being discarded. Each line carries a UTC time; a calm Mac gets a snapshot a minute, and every tick is written while memory is under strain, with the 30 seconds before it. The file is capped at 20 MiB plus `daemon.log.1`. `maq service install` reloads a changed plist (#18).
+
 ## [0.1.0] - 2026-11-29
 
 ### Added
