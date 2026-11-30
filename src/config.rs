@@ -27,7 +27,7 @@ impl Budget {
 }
 
 /// A named set of the thresholds that decide how close to the red zone maq lets the Mac go.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Profile {
     Cautious,
     #[default]
@@ -160,7 +160,7 @@ impl Default for Config {
 
 impl Config {
     /// `profile` names the profile chosen on the command line; it wins over the config's key.
-    pub(crate) fn load(path: &Path, profile: Option<&str>) -> io::Result<Self> {
+    pub(crate) fn load(path: &Path, profile: Option<Profile>) -> io::Result<Self> {
         const MAX_CONFIG_BYTES: u64 = 64 * 1024;
         let file = match File::open(path) {
             Ok(file) => file,
@@ -180,14 +180,14 @@ impl Config {
     /// The thresholds every brake test before the profiles was written against.
     #[cfg(test)]
     pub(crate) fn cautious() -> Self {
-        Self::parse("", Some("cautious")).expect("cautious profile")
+        Self::parse("", Some(Profile::Cautious)).expect("cautious profile")
     }
 
     /// The profile fills each of its keys the config leaves out; a key written in the config wins.
-    fn parse(text: &str, profile: Option<&str>) -> io::Result<Self> {
+    fn parse(text: &str, profile: Option<Profile>) -> io::Result<Self> {
         let mut table: toml::Table = text.parse().map_err(io::Error::other)?;
         let profile = match (profile, table.remove("profile")) {
-            (Some(name), _) => Profile::named(name)?,
+            (Some(profile), _) => profile,
             (None, Some(toml::Value::String(name))) => Profile::named(&name)?,
             (None, Some(_)) => return Err(io::Error::other("profile must be a string")),
             (None, None) => Profile::default(),
@@ -405,7 +405,8 @@ nice = 0
 
     #[test]
     fn the_command_line_profile_overrides_the_config_key() {
-        let config = Config::parse("profile = \"packed\"", Some("cautious")).expect("valid config");
+        let config =
+            Config::parse("profile = \"packed\"", Some(Profile::Cautious)).expect("valid config");
         assert_eq!(config.profile, Profile::Cautious);
         assert_eq!(
             thresholds(&config),
@@ -416,7 +417,6 @@ nice = 0
     #[test]
     fn an_unknown_profile_fails_startup() {
         assert!(Config::parse("profile = \"turbo\"", None).is_err());
-        assert!(Config::parse("", Some("turbo")).is_err());
         assert!(Config::parse("profile = 3", None).is_err());
     }
 
