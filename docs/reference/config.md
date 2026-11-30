@@ -4,7 +4,8 @@ The daemon reads `~/Library/Application Support/maq/config.toml` once, when it s
 `maq service install` after each change to restart it. The file is optional, and so is every key in
 it: a key left out takes its profile's value or the default below.
 
-The daemon refuses to start, and exits 125 with the file's path and the reason, when the file:
+The daemon refuses to start, and exits 125 with the file's path and the reason, when the file
+(a key or value error also names its line and column):
 
 - is not valid TOML (a key written twice, for example), or is larger than 64 KiB;
 - has an unknown key;

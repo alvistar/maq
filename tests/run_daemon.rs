@@ -1158,7 +1158,12 @@ fn status_rejects_a_non_utf8_operand() {
         .output()
         .expect("invoke maq");
     assert_eq!(output.status.code(), Some(125));
-    assert_eq!(output.stderr, b"maq: usage: maq status [--json]\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Usage: maq status"), "{stderr}");
+    assert!(
+        stderr.lines().all(|line| line.starts_with("maq:")),
+        "{stderr}"
+    );
 }
 
 impl Daemon {
@@ -1808,4 +1813,43 @@ fn waiting_redeclarations_preserve_order_when_enqueue_times_tie() {
     let jobs = status_jobs(&daemon);
     assert_eq!(jobs[0]["command"][0], "first");
     assert_eq!(jobs[1]["command"][0], "second");
+}
+
+#[test]
+fn help_prints_every_command_and_usage_errors_exit_125() {
+    let help = Command::new(MAQ)
+        .arg("--help")
+        .output()
+        .expect("invoke maq");
+    assert_eq!(help.status.code(), Some(0), "{help:?}");
+    let text = String::from_utf8(help.stdout).expect("help UTF-8");
+    for command in ["run", "status", "service", "daemon"] {
+        assert!(text.contains(command), "{command}: {text}");
+    }
+    let run_help = Command::new(MAQ)
+        .args(["run", "--help"])
+        .output()
+        .expect("invoke maq");
+    assert_eq!(run_help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&run_help.stdout).contains("--mem"));
+    for args in [
+        &[][..],
+        &["turbo"][..],
+        &["run", "/usr/bin/true"][..],
+        &["run", "--"][..],
+        &["status", "--yaml"][..],
+        &["service"][..],
+    ] {
+        let output = Command::new(MAQ)
+            .args(args)
+            .env("MAQ_SOCKET", "/nonexistent/maq.sock")
+            .output()
+            .expect("invoke maq");
+        assert_eq!(output.status.code(), Some(125), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).expect("diagnostic UTF-8");
+        assert!(
+            !stderr.is_empty() && stderr.lines().all(|line| line.starts_with("maq:")),
+            "{args:?}: {stderr}"
+        );
+    }
 }

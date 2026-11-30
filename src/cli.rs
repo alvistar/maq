@@ -4,74 +4,67 @@ use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use crate::config::{GIB, MIB};
+use clap::{Parser, Subcommand};
 
+use crate::config::{GIB, MIB, Profile};
+
+/// A machine-wide queue for long commands: it admits each job by its declared memory and
+/// the Mac's memory pressure, freezes the newest jobs under pressure, and kills one only at
+/// the cliff.
+#[derive(Parser)]
+#[command(name = "maq", version)]
+struct Cli {
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
 pub(crate) enum Action {
+    /// Queue a command, run it when the queue grants it, and exit with its code.
     Run {
+        /// The memory request: an integer and a unit, G or M (6G, 512M).
+        #[arg(long, value_name = "SIZE", value_parser = memory_arg)]
         mem: Option<u64>,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
         argv: Vec<OsString>,
     },
+    /// Show the queue: waiting, running and frozen jobs.
     Status {
+        /// Print JSON instead of a table.
+        #[arg(long)]
         json: bool,
     },
-    Daemon {
-        profile: Option<String>,
-    },
+    /// Install or uninstall the per-user launchd service that runs the daemon.
     Service {
-        install: bool,
+        #[command(subcommand)]
+        operation: Service,
+    },
+    /// Run the daemon in the foreground (the launchd service runs this).
+    Daemon {
+        /// The profile; it wins over the config's `profile` key.
+        #[arg(long, value_enum)]
+        profile: Option<Profile>,
     },
 }
 
-pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Action, &'static str> {
-    let mut args = arguments.into_iter();
-    match args.next().as_deref().and_then(OsStr::to_str) {
-        Some("run") => {
-            let mut separator = args.next();
-            let mem = if separator.as_deref() == Some(OsStr::new("--mem")) {
-                let mem = args
-                    .next()
-                    .and_then(|arg| parse_memory(&arg))
-                    .ok_or("--mem requires an integer followed by G or M")?;
-                separator = args.next();
-                Some(mem)
-            } else {
-                None
-            };
-            if separator.as_deref() != Some(OsStr::new("--")) {
-                return Err("usage: maq run [--mem <n>G|<n>M] -- <command> [args…]");
-            }
-            let command: Vec<_> = args.collect();
-            if command.is_empty() {
-                return Err("missing command after --");
-            }
-            Ok(Action::Run { mem, argv: command })
-        }
-        Some("status") => match (args.next(), args.next()) {
-            (None, None) => Ok(Action::Status { json: false }),
-            (Some(flag), None) if flag == "--json" => Ok(Action::Status { json: true }),
-            _ => Err("usage: maq status [--json]"),
-        },
-        Some("daemon") => match (args.next(), args.next(), args.next()) {
-            (None, None, None) => Ok(Action::Daemon { profile: None }),
-            (Some(flag), Some(name), None) if flag == "--profile" => name
-                .into_string()
-                .map(|name| Action::Daemon {
-                    profile: Some(name),
-                })
-                .map_err(|_| "--profile requires a profile name"),
-            _ => Err("usage: maq daemon [--profile cautious|balanced|packed]"),
-        },
-        Some("service") => match (args.next(), args.next()) {
-            (Some(operation), None) if operation == "install" => {
-                Ok(Action::Service { install: true })
-            }
-            (Some(operation), None) if operation == "uninstall" => {
-                Ok(Action::Service { install: false })
-            }
-            _ => Err("usage: maq service install | uninstall"),
-        },
-        _ => Err("usage: maq <run|status|service|daemon>"),
-    }
+#[derive(Clone, Copy, Subcommand)]
+pub(crate) enum Service {
+    /// Write the plist and (re)load the service.
+    Install,
+    /// Unload the service and remove the plist.
+    Uninstall,
+}
+
+/// What the command line asks for, or the text and exit code to end with: help and version
+/// go to stdout with 0, a usage error to stderr with 125.
+pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Action, clap::Error> {
+    Cli::try_parse_from(std::iter::once(OsString::from("maq")).chain(arguments))
+        .map(|cli| cli.action)
+}
+
+fn memory_arg(arg: &str) -> Result<u64, &'static str> {
+    parse_memory(arg.as_ref()).ok_or("expected an integer followed by G or M")
 }
 
 pub(crate) fn parse_memory(arg: &OsStr) -> Option<u64> {

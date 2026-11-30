@@ -1,8 +1,10 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use confique::{Config as _, Layer as _};
 use serde::{Deserialize, Deserializer, de};
 
 pub(crate) const MIB: u64 = 1024 * 1024;
@@ -27,7 +29,8 @@ impl Budget {
 }
 
 /// A named set of the thresholds that decide how close to the red zone maq lets the Mac go.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Profile {
     Cautious,
     #[default]
@@ -44,17 +47,6 @@ struct Thresholds {
 }
 
 impl Profile {
-    fn named(name: &str) -> io::Result<Self> {
-        match name {
-            "cautious" => Ok(Self::Cautious),
-            "balanced" => Ok(Self::Balanced),
-            "packed" => Ok(Self::Packed),
-            _ => Err(io::Error::other(format!(
-                "unknown profile {name:?}: expected cautious, balanced or packed"
-            ))),
-        }
-    }
-
     const fn thresholds(self) -> Thresholds {
         match self {
             Self::Cautious => Thresholds {
@@ -82,85 +74,89 @@ impl Profile {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// The daemon's settings: each key's default is here, the profile fills the keys it names, and
+/// `config.toml` wins over both.
+#[derive(Clone, Debug, confique::Config)]
+#[config(layer_attr(serde(deny_unknown_fields)))]
 pub(crate) struct Config {
-    #[serde(skip)]
+    #[config(default = "balanced")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the profile acts through the keys it fills")
+    )]
     pub(crate) profile: Profile,
-    #[serde(deserialize_with = "parse_budget")]
+    #[config(deserialize_with = parse_budget)]
     pub(crate) budget: Budget,
-    #[serde(deserialize_with = "parse_memory")]
+    #[config(default = "4G", deserialize_with = parse_memory)]
     pub(crate) default_request: u64,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "10m", deserialize_with = parse_duration)]
     pub(crate) head_pass_limit: Duration,
     pub(crate) gate_close_ratio: f64,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(deserialize_with = parse_duration)]
     pub(crate) gate_close_window: Duration,
     pub(crate) freeze_ratio: f64,
+    #[config(default = 1.25)]
     pub(crate) gate_open_ratio: f64,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "10s", deserialize_with = parse_duration)]
     pub(crate) gate_open_calm: Duration,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "1s", deserialize_with = parse_duration)]
     pub(crate) tick: Duration,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "5s", deserialize_with = parse_duration)]
     pub(crate) restart_wait: Duration,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(deserialize_with = parse_duration)]
     pub(crate) freeze_avg_window: Duration,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "20s", deserialize_with = parse_duration)]
     pub(crate) freeze_interval: Duration,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "20s", deserialize_with = parse_duration)]
     pub(crate) resume_interval: Duration,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "5m", deserialize_with = parse_duration)]
     pub(crate) damping_window: Duration,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "160s", deserialize_with = parse_duration)]
     pub(crate) damping_max_calm: Duration,
+    #[config(default = 0.90)]
     pub(crate) cliff_compressor_ratio: f64,
-    #[serde(deserialize_with = "parse_memory")]
+    #[config(default = "8G", deserialize_with = parse_memory)]
     pub(crate) cliff_swap_disk_min: u64,
-    #[serde(deserialize_with = "parse_memory")]
+    #[config(default = "256M", deserialize_with = parse_memory)]
     pub(crate) cliff_stuck_swap_min: u64,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "15s", deserialize_with = parse_duration)]
     pub(crate) cliff_stuck_swap_for: Duration,
-    #[serde(deserialize_with = "parse_duration")]
+    #[config(default = "10s", deserialize_with = parse_duration)]
     pub(crate) cliff_kill_interval: Duration,
+    #[config(default = 2)]
     pub(crate) max_attempts: u32,
+    #[config(default = 0)]
     pub(crate) nice: u8,
 }
 
+/// Built once: the client reads `tick` from it on every send and signal.
+static DEFAULT: LazyLock<Config> =
+    LazyLock::new(|| Config::parse("", None).expect("the defaults are a valid config"));
+
 impl Default for Config {
     fn default() -> Self {
-        let thresholds = Profile::default().thresholds();
-        Self {
-            profile: Profile::default(),
-            budget: Budget::Percent(thresholds.budget_percent),
-            default_request: 4 * GIB,
-            head_pass_limit: Duration::from_mins(10),
-            gate_close_ratio: thresholds.gate_close_ratio,
-            gate_close_window: Duration::from_secs(u64::from(thresholds.gate_close_window)),
-            freeze_ratio: thresholds.freeze_ratio,
-            gate_open_ratio: 1.25,
-            gate_open_calm: Duration::from_secs(10),
-            tick: Duration::from_secs(1),
-            restart_wait: Duration::from_secs(5),
-            freeze_avg_window: Duration::from_secs(u64::from(thresholds.freeze_avg_window)),
-            freeze_interval: Duration::from_secs(20),
-            resume_interval: Duration::from_secs(20),
-            damping_window: Duration::from_mins(5),
-            damping_max_calm: Duration::from_secs(160),
-            cliff_compressor_ratio: 0.90,
-            cliff_swap_disk_min: 8 * GIB,
-            cliff_stuck_swap_min: 256 * MIB,
-            cliff_stuck_swap_for: Duration::from_secs(15),
-            cliff_kill_interval: Duration::from_secs(10),
-            max_attempts: 2,
-            nice: 0,
+        DEFAULT.clone()
+    }
+}
+
+impl Config {
+    /// The layer of the keys a profile sets; the config file wins over it.
+    fn profile_layer(profile: Profile) -> ConfigLayer {
+        let thresholds = profile.thresholds();
+        ConfigLayer {
+            budget: Some(Budget::Percent(thresholds.budget_percent)),
+            gate_close_ratio: Some(thresholds.gate_close_ratio),
+            gate_close_window: Some(Duration::from_secs(u64::from(thresholds.gate_close_window))),
+            freeze_ratio: Some(thresholds.freeze_ratio),
+            freeze_avg_window: Some(Duration::from_secs(u64::from(thresholds.freeze_avg_window))),
+            ..ConfigLayer::empty()
         }
     }
 }
 
 impl Config {
     /// `profile` names the profile chosen on the command line; it wins over the config's key.
-    pub(crate) fn load(path: &Path, profile: Option<&str>) -> io::Result<Self> {
+    pub(crate) fn load(path: &Path, profile: Option<Profile>) -> io::Result<Self> {
         const MAX_CONFIG_BYTES: u64 = 64 * 1024;
         let file = match File::open(path) {
             Ok(file) => file,
@@ -180,44 +176,23 @@ impl Config {
     /// The thresholds every brake test before the profiles was written against.
     #[cfg(test)]
     pub(crate) fn cautious() -> Self {
-        Self::parse("", Some("cautious")).expect("cautious profile")
+        Self::parse("", Some(Profile::Cautious)).expect("cautious profile")
     }
 
-    /// The profile fills each of its keys the config leaves out; a key written in the config wins.
-    fn parse(text: &str, profile: Option<&str>) -> io::Result<Self> {
-        let mut table: toml::Table = text.parse().map_err(io::Error::other)?;
-        let profile = match (profile, table.remove("profile")) {
-            (Some(name), _) => Profile::named(name)?,
-            (None, Some(toml::Value::String(name))) => Profile::named(&name)?,
-            (None, Some(_)) => return Err(io::Error::other("profile must be a string")),
-            (None, None) => Profile::default(),
-        };
-        let thresholds = profile.thresholds();
-        for (key, value) in [
-            (
-                "budget",
-                toml::Value::String(format!("{}%", thresholds.budget_percent)),
-            ),
-            (
-                "gate_close_ratio",
-                toml::Value::Float(thresholds.gate_close_ratio),
-            ),
-            (
-                "gate_close_window",
-                toml::Value::String(format!("{}s", thresholds.gate_close_window)),
-            ),
-            ("freeze_ratio", toml::Value::Float(thresholds.freeze_ratio)),
-            (
-                "freeze_avg_window",
-                toml::Value::String(format!("{}s", thresholds.freeze_avg_window)),
-            ),
-        ] {
-            table.entry(key).or_insert(value);
-        }
-        let mut config: Self = toml::Value::Table(table)
-            .try_into()
-            .map_err(io::Error::other)?;
-        config.profile = profile;
+    /// Layers, highest first: the command line's profile, the file, the profile's keys, the
+    /// defaults. The file is read on its own first, because its `profile` picks the third layer.
+    fn parse(text: &str, profile: Option<Profile>) -> io::Result<Self> {
+        let file: ConfigLayer = toml::from_str(text).map_err(io::Error::other)?;
+        let profile = profile.or(file.profile).unwrap_or_default();
+        let config = Self::builder()
+            .layer(ConfigLayer {
+                profile: Some(profile),
+                ..ConfigLayer::empty()
+            })
+            .layer(file)
+            .layer(Self::profile_layer(profile))
+            .load()
+            .map_err(|error| io::Error::other(format!("{error:#}")))?;
         let invalid = if config.tick.is_zero() {
             Some("tick must be positive")
         } else if config.gate_close_window.is_zero() || config.freeze_avg_window.is_zero() {
@@ -405,7 +380,8 @@ nice = 0
 
     #[test]
     fn the_command_line_profile_overrides_the_config_key() {
-        let config = Config::parse("profile = \"packed\"", Some("cautious")).expect("valid config");
+        let config =
+            Config::parse("profile = \"packed\"", Some(Profile::Cautious)).expect("valid config");
         assert_eq!(config.profile, Profile::Cautious);
         assert_eq!(
             thresholds(&config),
@@ -416,13 +392,32 @@ nice = 0
     #[test]
     fn an_unknown_profile_fails_startup() {
         assert!(Config::parse("profile = \"turbo\"", None).is_err());
-        assert!(Config::parse("", Some("turbo")).is_err());
         assert!(Config::parse("profile = 3", None).is_err());
+    }
+
+    #[test]
+    fn a_bad_profile_key_fails_even_when_the_command_line_names_one() {
+        assert!(Config::parse("profile = \"turbo\"", Some(Profile::Cautious)).is_err());
     }
 
     #[test]
     fn a_freeze_ratio_at_or_above_the_resume_ratio_fails_startup() {
         assert!(Config::parse("freeze_ratio = 1.25", None).is_err());
         assert!(Config::parse("freeze_ratio = 0.0", None).is_err());
+    }
+
+    #[test]
+    fn a_bad_key_or_value_names_its_line_and_column() {
+        for (text, line) in [
+            (
+                "profile = \"packed\"\n\nbudget = \"24X\"",
+                "line 3, column 10",
+            ),
+            ("tick = \"1s\"\nfreeze_rate = 0.5", "line 2, column 1"),
+            ("profile = 3", "line 1, column 11"),
+        ] {
+            let error = Config::parse(text, None).expect_err(text).to_string();
+            assert!(error.contains(line), "{text}: {error}");
+        }
     }
 }
