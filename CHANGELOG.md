@@ -7,6 +7,11 @@ and maq uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `config.toml` keys for the daemon's log: `log_file`, `log_max_size`, `log_ring`, `log_snapshot_interval` and `log_arm_compressor_ratio`. `maq service install --log <path>` wins over `log_file`; `maq daemon --log <path>` is what the plist passes.
+- When `maq service install` moves the log, or on `maq service uninstall`, maq asks on a terminal before deleting the old log and its `.1`; without a terminal they stay. `--purge` deletes them without asking.
+
 ### Changed
 
 - `maq --help`, `maq <command> --help` and `maq --version` print to stdout and exit 0; a usage error still exits 125 with every line prefixed `maq:`, now with clap's reason and usage. An unknown `--profile` is a usage error.
