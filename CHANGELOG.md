@@ -7,6 +7,8 @@ and maq uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
 ### Added
 
 - `config.toml` keys for the daemon's log: `log_file`, `log_max_size`, `log_ring`, `log_snapshot_interval` and `log_arm_compressor_ratio`. `maq service install --log <path>` wins over `log_file`; `maq daemon --log <path>` is what the plist passes.
